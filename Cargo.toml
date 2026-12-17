@@ -1,0 +1,16 @@
+[package]
+name = "fih"
+version = "0.1.0"
+edition = "2021"
+description = "a small agent harness that plans, routes and runs steps on local models"
+license = "Apache-2.0"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = "2"
+regex = "1"
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+strip = true

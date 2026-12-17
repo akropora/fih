@@ -1,0 +1,36 @@
+# fih's config. Copy it to ~/.config/fih/config.toml (or point $FIH_CONFIG at it).
+# Only [models] code is required. A repo cannot override this file: it can only add
+# .fih/skills/ and a [deploy] command in .fih/config.toml.
+
+[endpoint]
+# Any OpenAI-compatible server: fih posts to <url>/v1/chat/completions with a JSON
+# schema in response_format. Ollama on this machine is the default.
+url = "http://localhost:11434"
+# The bearer key, if the server wants one. Easiest: run `fih login` once -- it saves the
+# key to ~/.config/fih/key (0600) and fih finds it with no line here. Or name a file
+# ($FIH_KEY wins over both):
+# key_file = "~/.config/fih/key"
+# Parallel calls at most.
+inflight = 2
+
+[models]
+# Code steps. Required.
+code = "qwen3:8b"
+# The planner. Default: code.
+# plan = "qwen3:8b"
+# Reruns a code step the code model refused (an abliterated model). Default: none.
+# open = ""
+# Read steps run on these in parallel; delegate uses the first. Default: code.
+small = ["qwen2.5:3b"]
+# Judges each call with effects before it runs (a block asks the user).
+# Default: no watcher.
+watcher = ["qwen2.5:3b"]
+# Models that share one machine: fih runs them one at a time and batches their steps,
+# so each loads once. Default: none.
+serial = ["qwen3:8b"]
+
+[ssh]
+# Aliases from your ~/.ssh/config that the ssh tool may reach. Keys stay in your ssh
+# config and agent; fih never reads them. A command that only reads runs without
+# asking; anything else waits for your approval. Default: none (ssh is off).
+hosts = []

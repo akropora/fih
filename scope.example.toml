@@ -1,0 +1,17 @@
+# An authorized engagement's scope. Copy to `.fih/scope.toml` in the repo fih runs
+# in. Its presence turns fih to pentest mode: `fetch` (and, later, scoped `run`
+# egress) reach only the hosts named here, and the planner is told the boundary. No
+# file, or no targets, and fih is a general coding harness with no engagement.
+#
+# v1 matches on host only -- a `:port` is advisory, and there is no CIDR or wildcard
+# yet. CTF boxes published on the fih VM's localhost work today; external targets
+# wait on the egress-allowlist slice (see DESIGN.md).
+
+[engagement]
+client  = "Acme Corp"
+window  = "2026-12-01..2026-12-20"
+targets = [
+  "10.13.37.5",
+  "ctf.local",
+  "localhost:8080",   # a CTF box on the VM's loopback
+]
