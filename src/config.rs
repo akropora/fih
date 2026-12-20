@@ -52,7 +52,7 @@ pub fn key_path() -> PathBuf {
 }
 
 /// The gateway's host, no scheme and no port, for the VM egress fence's `api:9100` allow.
-/// `http://api.tail2a925b.ts.net:9100` -> `api.tail2a925b.ts.net`.
+/// `http://api.example.ts.net:9100` -> `api.example.ts.net`.
 pub fn gateway_host(url: &str) -> String {
     let authority = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
     match authority.rsplit_once(':') {
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn gateway_host_strips_scheme_and_port() {
-        assert_eq!(gateway_host("http://api.tail2a925b.ts.net:9100"), "api.tail2a925b.ts.net");
+        assert_eq!(gateway_host("http://api.example.ts.net:9100"), "api.example.ts.net");
         assert_eq!(gateway_host("http://localhost:11434/v1"), "localhost");
         assert_eq!(gateway_host("https://example.com"), "example.com");
     }

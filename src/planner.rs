@@ -413,11 +413,11 @@ pub fn replan(m: &dyn Model, dir: &Path, p: &Plan, failed: &Step) -> Result<Plan
 mod tests {
     use super::*;
 
-    /// Live 2026-12-02: "check uptime on mbp2-claude over ssh" became a grep of a
+    /// Live 2026-12-02: "check uptime on build-box over ssh" became a grep of a
     /// device.toml. A read over ssh has no repo files, and repair must keep it.
     #[test]
     fn a_read_over_ssh_has_no_files_and_stays() {
-        let j = r#"{"goal":"g","steps":[{"title":"Uptime","class":"small","files":[],"do":"Run uptime on mbp2-claude over ssh.","check":"true"}]}"#;
+        let j = r#"{"goal":"g","steps":[{"title":"Uptime","class":"small","files":[],"do":"Run uptime on build-box over ssh.","check":"true"}]}"#;
         let p = to_plan(j).unwrap();
         assert_eq!((p.steps.len(), p.steps[0].check.as_str()), (1, "test -s .wp/1.out"));
         let j = r#"{"goal":"g","steps":[{"title":"Look","class":"small","files":[],"do":"Look around.","check":"true"}]}"#;
@@ -426,12 +426,12 @@ mod tests {
 
     #[test]
     fn a_task_that_names_a_host_needs_an_ssh_step_on_it() {
-        let hosts = ["api-claude".to_string(), "mbp2-claude".to_string()];
+        let hosts = ["api-host".to_string(), "build-box".to_string()];
         let live = to_plan(r#"{"goal":"g","steps":[{"title":"t","class":"small","files":["notes.md"],"do":"grep -r hosts notes.md","check":"true"}]}"#).unwrap();
-        let e = host_rule("check uptime on api-claude over ssh", &hosts, &live).unwrap_err();
-        assert!(e.contains("names the host api-claude"), "{e}");
-        let good = to_plan(r#"{"goal":"g","steps":[{"title":"t","class":"small","files":[],"do":"Run uptime on api-claude with ssh.","check":"true"}]}"#).unwrap();
-        assert!(host_rule("check uptime on api-claude over ssh", &hosts, &good).is_ok());
+        let e = host_rule("check uptime on api-host over ssh", &hosts, &live).unwrap_err();
+        assert!(e.contains("names the host api-host"), "{e}");
+        let good = to_plan(r#"{"goal":"g","steps":[{"title":"t","class":"small","files":[],"do":"Run uptime on api-host with ssh.","check":"true"}]}"#).unwrap();
+        assert!(host_rule("check uptime on api-host over ssh", &hosts, &good).is_ok());
         assert!(host_rule("fix the slug", &hosts, &live).is_ok(), "no host named, no rule");
     }
 

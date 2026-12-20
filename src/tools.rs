@@ -298,7 +298,7 @@ fn write(ctx: &mut Ctx, rel: &str, text: &str) -> Result<Out, String> {
 
 /// `run` stays on this machine: a remote shell through `run` would skip the ssh tool's
 /// host allowlist, its read-only test and the user's approval (live 2026-12-02: coral ran
-/// `sleep 5 && ssh -t mbp2-claude uptime` through run).
+/// `sleep 5 && ssh -t build-box uptime` through run).
 fn remote(cmd: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(^|[;&|(`]|\$\(|\b(xargs|exec|env|then|do|else|time|nohup|timeout\s+\S+)\s)\s*(\S*/)?(ssh|scp|sftp|rsync|mosh|autossh)\b|\btailscale\s+ssh\b")
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn ssh_allowlist_and_never_cut_access() {
         let (_d, mut c) = repo("ssh");
-        rejects(call(&mut c, "ssh", &json!({"host": "mac-server", "cmd": "uptime"})), "not on the allowlist");
+        rejects(call(&mut c, "ssh", &json!({"host": "example-host", "cmd": "uptime"})), "not on the allowlist");
         for (cmd, why) in [("sudo pfctl -d", "sudo"), ("pfctl -f /etc/pf.conf", "pfctl"),
                            ("vi /etc/ssh/sshd_config", "sshd_config"), ("tailscale --accept-routes up", "tailscale"),
                            ("tailscale down", "tailscale"), ("git push", "git push")] {
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn run_never_reaches_another_machine() {
         let (_d, mut c) = repo("remote");
-        for cmd in ["ssh mbp2-claude uptime", "sleep 5 && ssh -t mbp2-claude 'uptime' || echo x", "echo $(ssh h id)",
+        for cmd in ["ssh build-box uptime", "sleep 5 && ssh -t build-box 'uptime' || echo x", "echo $(ssh h id)",
                     "/usr/bin/ssh h", "timeout 5 ssh h", "scp a h:b", "rsync -a . h:/x", "tailscale ssh h", "ls | xargs ssh h"] {
             rejects(call(&mut c, "run", &json!({"cmd": cmd})), "use the ssh tool");
         }
