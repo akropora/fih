@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLAN: &str = "WORKPLAN.md";
 const RUN_LOG: &str = ".wp/run.jsonl";
-const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n>\n  --model picks the session model: magnesium, magnesium-mini, coral, coral-think, fisher3b, fisher1.5b, fisher-api";
+const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n>\n  --model picks the session model: magnesium-max, magnesium, magnesium-o3, magnesium-o1.5, coral, coral-think";
 
 /// Pull `--flag <value>` out of `args` (the first occurrence), returning the value. Leaves
 /// other args in place and order, so `fih --model coral plan "x"` becomes `fih plan "x"`.
