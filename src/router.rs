@@ -386,12 +386,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Fail open: a watcher with no answer lets the call through.
+    /// Fail closed: a watcher with no answer blocks the call for the user's approval,
+    /// and the effectful call does not run.
     #[test]
-    fn a_watcher_error_lets_the_call_through() {
-        let dir = repo("watch-open", &format!("approved: yes\ngoal: g\n{}", step(1, "code", "a")));
+    fn a_watcher_error_blocks_the_call_for_approval() {
+        let dir = repo("watch-closed", &format!("approved: yes\ngoal: g\n{}", step(1, "code", "a")));
         let p = go(&Replay::of(write("a")), Some(&Replay::of([])), None, &dir, true).unwrap();
-        assert_eq!(p.steps[0].status, Status::Done, "{}", p.steps[0].result);
+        assert_eq!(p.steps[0].status, Status::Blocked, "{}", p.steps[0].result);
+        assert!(p.steps[0].result.contains("needs approval") && p.steps[0].result.contains("watcher unavailable"), "{}", p.steps[0].result);
+        assert!(!dir.join("a").exists(), "the blocked write must not run");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

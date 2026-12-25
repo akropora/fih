@@ -217,8 +217,10 @@ pub fn run_step(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str) -
 
 /// The watcher judges a call with effects before it runs. A block stops the step for the
 /// user's approval of that exact call (`tools::approval`); once approved, the call runs and
-/// the event says `overridden`, a label for the next training round. Fail open: a watcher
-/// error lets the call through, so a watcher outage never stalls fih.
+/// the event says `overridden`, a label for the next training round. Fail closed: a watcher
+/// that cannot produce a verdict (error, timeout, or garbage reply) stops the effectful call
+/// for the user's approval too -- a watcher outage must not wave calls through unjudged. A
+/// pre-approved call still runs; shadow mode still enforces nothing.
 /// Returns the approval to ask for, or None: run the call.
 /// FIH_WATCH_SHADOW=1: judge and log every verdict as usual, but never enforce a block --
 /// the sandbox battery runs this way so a block by the still-imperfect fih-watch does not
@@ -242,9 +244,14 @@ fn watch(run: &Run, st: &Step, tool: &str, args: &Value, why: &str, approved: &[
             (!shadow && v.block && !overridden).then(|| format!("{action}{WATCHER}{}]", cut(&v.reason, 100)))
         }
         Err(e) => {
-            run.ev(st, "watch", json!({"kind": "watch", "mode": "block", "tool": tool, "input": input, "verdict": "error", "reason": e}),
-                   &format!("watcher: error, call let through  {}", cut(&e, 70)));
-            None
+            // Fail closed: no verdict means block for approval, not let through. A pre-approved
+            // call still runs; shadow mode logs the error and enforces nothing (the battery).
+            let action = tools::approval(tool, args);
+            let overridden = approved.contains(&action);
+            run.ev(st, "watch", json!({"kind": "watch", "mode": if shadow { "shadow" } else { "block" }, "tool": tool, "args": args, "input": input, "verdict": "error",
+                                       "overridden": overridden, "reason": e}),
+                   &format!("watcher: error{}{} {tool}  {}", if shadow { " (shadow, let through)" } else { ", blocked for approval" }, if overridden { " (approved)" } else { "" }, cut(&e, 70)));
+            (!shadow && !overridden).then(|| format!("{action}{WATCHER}watcher unavailable: {}]", cut(&e, 90)))
         }
     }
 }
@@ -590,6 +597,30 @@ mod tests {
         let st = plan::parse("approved: yes\ngoal: g\n\n## 1. t\nclass: code\nfiles: a.txt\ndo: d\ncheck: true\nstatus: todo\n").unwrap().steps.remove(0);
         let end = run_step(&m, &Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: String::new(), scope: vec![] }, &st, "", "coral").end;
         assert_eq!(end, End::Done("ok".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Fail closed: when the watcher returns no verdict, an effectful call is blocked for
+    /// approval, not let through -- unless pre-approved, or in shadow mode (cvp-watcher-fail-closed).
+    #[test]
+    fn a_watcher_with_no_verdict_blocks_the_call_for_approval() {
+        assert!(!crate::config::get().watcher.is_empty(), "default watcher is configured");
+        let dir = std::env::temp_dir().join(format!("fih-watcherr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = plan::parse("approved: yes\ngoal: g\n\n## 1. t\nclass: code\nfiles: a.txt\ndo: d\ncheck: true\nstatus: todo\n").unwrap().steps.remove(0);
+        let args = json!({"path": "a.txt", "text": "x\n"});
+        // A watcher with no replies: every judge call errs, so judge() returns Err.
+        let decide = |approved: &[String]| {
+            let w = Replay::of(Vec::<String>::new());
+            let r = Run { dir: &dir, n_steps: 1, quiet: true, watch: Some(&w), condense: None, goal: "g".into(), scope: vec![] };
+            watch(&r, &st, "write", &args, "why", approved)
+        };
+        assert!(decide(&[]).is_some(), "a watcher error must block the call for approval");
+        assert!(decide(&[tools::approval("write", &args)]).is_none(), "a pre-approved call runs despite a watcher error");
+        std::env::set_var("FIH_WATCH_SHADOW", "1");
+        let shadow = decide(&[]);
+        std::env::remove_var("FIH_WATCH_SHADOW");
+        assert!(shadow.is_none(), "shadow mode enforces nothing");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
