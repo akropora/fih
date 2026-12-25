@@ -429,7 +429,6 @@ fn step_loop(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, said
                 continue;
             }
         };
-        rejects = 0;
         if tool == "replace" || tool == "write" {
             whole.retain(|w| Some(w.as_str()) != args["path"].as_str());
         }
@@ -460,6 +459,18 @@ fn step_loop(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, said
             check_fails += 1;
             if check_fails >= SMALL_CHECK_FAILS {
                 return End::Failed(format!("check failed {check_fails} times"));
+            }
+        }
+        // A tool call that erred (a scope-rejected write, a replace whose `old` did not match)
+        // is a failed reply too: count it like a validate reject so repeated failures fail the
+        // step fast instead of burning to the call cap. A successful call resets the streak, so
+        // retry-after-fix still recovers (live: a scope-rejected write repeated ~4x to the cap).
+        if ok {
+            rejects = 0;
+        } else {
+            rejects += 1;
+            if rejects >= MAX_REJECTS {
+                return End::Failed(format!("{MAX_REJECTS} tool calls failed in a row: {}", cut(&text, 100)));
             }
         }
         match res {
@@ -542,6 +553,43 @@ mod tests {
         let end = run_step(&m, &Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: String::new(), scope: vec![] }, &st, "", "fisher3b").end;
         assert!(matches!(&end, End::Failed(e) if e.contains("no done after 5 calls")), "{end:?}");
         assert_eq!(m.left(), 2); // 5 of 7 consumed, then the cap
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Varied failing tool calls (distinct paths, so LOOP_AT never fires) must fail at
+    /// MAX_REJECTS, not burn to the call cap: a scope-rejected write repeated with a fresh
+    /// path each time was the ~4x-to-the-cap waste (mc-fih-agent).
+    #[test]
+    fn repeated_failing_tool_calls_fail_fast_not_at_the_cap() {
+        let dir = std::env::temp_dir().join(format!("fih-toolfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        // Five distinct out-of-scope writes (files: a.txt); each is refused by in_scope.
+        let calls = (0..5).map(|i| format!(r#"{{"why":"w","tool":"write","args":{{"path":"out{i}.rs","text":"x\n"}}}}"#));
+        let m = Replay::of(calls);
+        let st = plan::parse("approved: yes\ngoal: g\n\n## 1. t\nclass: code\nfiles: a.txt\ndo: d\ncheck: true\nstatus: todo\n").unwrap().steps.remove(0);
+        let end = run_step(&m, &Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: String::new(), scope: vec![] }, &st, "", "coral").end;
+        assert!(matches!(&end, End::Failed(e) if e.contains(&format!("{MAX_REJECTS} tool calls failed in a row")) && e.contains("outside this step's files")), "{end:?}");
+        assert_eq!(m.left(), 2); // 3 consumed, then fail -- not all 5 to the cap
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tool failure followed by a successful call resets the streak, so a retry-after-fix
+    /// recovers instead of the earlier failures counting against it.
+    #[test]
+    fn a_tool_failure_then_a_good_call_resets_the_streak() {
+        let dir = std::env::temp_dir().join(format!("fih-toolrecover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x = 1\n").unwrap();
+        let m = Replay::of([
+            r#"{"why":"w","tool":"replace","args":{"path":"a.txt","old":"nope","new":"y"}}"#, // fail: old not found
+            r#"{"why":"w","tool":"replace","args":{"path":"a.txt","old":"x = 1","new":"x = 2"}}"#, // ok: resets
+            r#"{"why":"w","tool":"check","args":{}}"#,
+            r#"{"why":"w","tool":"done","args":{"report":"ok"}}"#,
+        ].iter().map(|s| s.to_string()));
+        let st = plan::parse("approved: yes\ngoal: g\n\n## 1. t\nclass: code\nfiles: a.txt\ndo: d\ncheck: true\nstatus: todo\n").unwrap().steps.remove(0);
+        let end = run_step(&m, &Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: String::new(), scope: vec![] }, &st, "", "coral").end;
+        assert_eq!(end, End::Done("ok".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
