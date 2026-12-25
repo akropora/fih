@@ -63,13 +63,22 @@ impl Gateway {
             body["response_format"] = json!({"type": "json_schema",
                 "json_schema": {"name": "plan", "strict": true, "schema": s}});
         }
-        let res = match self.once(&body) {
+        let send = |b: &Value| match self.once(b) {
             Err(GwError::Retry(_)) => {
                 thread::sleep(RETRY_WAIT);
-                self.once(&body)
+                self.once(b)
             }
             other => other,
         };
+        let mut res = send(&body);
+        // A model with no chain of thought 400s on reasoning_effort ("does not support
+        // thinking") -- the granite/qwen minis do. Drop the field and retry, so a mini can
+        // plan: a plan/recon step routed to a mini would otherwise 400 on every call
+        // (live 2026-12-25: magnesium-o1.5/o3 as plan models).
+        if matches!(&res, Err(GwError::Fatal(m)) if m.contains("does not support thinking")) {
+            if let Some(o) = body.as_object_mut() { o.remove("reasoning_effort"); }
+            res = send(&body);
+        }
         res.map_err(|(GwError::Fatal(m) | GwError::Retry(m))| m)
     }
 
@@ -114,7 +123,11 @@ impl Gateway {
                 return Err(GwError::Fatal(format!(
                     "your key does not unlock `{m}`. Get a key with more models at https://try.akropora.xyz")));
             }
-            Err(ureq::Error::Status(code, _)) => return Err(GwError::Fatal(format!("gateway answered {code}"))),
+            Err(ureq::Error::Status(code, resp)) => {
+                // Keep the body (truncated): a 400 carries why, e.g. "does not support thinking".
+                let b: String = resp.into_string().unwrap_or_default().chars().take(200).collect();
+                return Err(GwError::Fatal(if b.is_empty() { format!("gateway answered {code}") } else { format!("gateway answered {code}: {b}") }));
+            }
             Err(ureq::Error::Transport(t)) => return Err(GwError::Retry(format!("gateway unreachable: {t}"))),
         };
         let v: Value = serde_json::from_str(&text).map_err(|_| GwError::Retry("gateway reply was not JSON".into()))?;
@@ -162,6 +175,18 @@ mod tests {
         let e = g.chat("coral", &[], None, 100, false).unwrap_err();
         assert!(e.contains("401") && !e.contains("secret-key"));
         assert!(g.chat("coral", &[], None, 100, false).unwrap_err().contains("earlier"));
+    }
+
+    #[test]
+    fn a_model_without_thinking_retries_without_reasoning_effort() {
+        // First call 400s "does not support thinking" (a mini); the retry (reasoning_effort
+        // dropped) succeeds. Without the fallback, a plan step on a mini would 400 every time.
+        let url = stub(vec![
+            (400, "application/json", r#"{"error":{"message":"\"magnesium-o1.5\" does not support thinking"}}"#.into()),
+            (200, "application/json", r#"{"choices":[{"message":{"content":"{}"}}],"usage":{}}"#.into()),
+        ]);
+        let r = Gateway::new(&url, "k").unwrap().chat("magnesium-o1.5", &[], None, 100, true).unwrap();
+        assert_eq!(r.content, "{}");
     }
 
     #[test]
