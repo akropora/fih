@@ -3,7 +3,8 @@
 //! - `small` steps run off the M1, in parallel, up to the key's `inflight`.
 //! - M1 steps (`coral`, `coral-ablit`) run one at a time; the loaded model's
 //!   ready steps go first, so each model loads once when `needs` allow it.
-//! - A failed `small` step escalates once to `coral`.
+//! - A failed `small` step (and a `plan` step on a cheaper-than-code model)
+//!   escalates once to the code model.
 //! - A `code` step that refuses (a phrase, else a `fisher3b` yes/no) runs
 //!   again on `coral-ablit`, and the plan marks it `open`.
 
@@ -92,7 +93,8 @@ fn reset_files(dir: &Path, st: &Step) {
     }
 }
 
-/// Run one step with routing: escalation for `small`, refusal fallback for `code`.
+/// Run one step with routing: escalation for `small` (and a cheaper-than-code `plan`),
+/// refusal fallback for `code`.
 /// Returns the end, the step as it ran (its class may now be `open`), and the last model.
 fn route(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, loaded: &mut Option<String>) -> (End, Step, String) {
     let mut st = st.clone();
@@ -104,7 +106,10 @@ fn route(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, loaded: 
         return (end, st, model.into());
     }
     match st.class {
-        Class::Small if model != crate::config::get().code => {
+        // A failed cheap step escalates once to the code model: `small` always, and `plan`
+        // when it is assigned a cheaper model than code (routing: plan/recon on a mini, with
+        // the bigger model as the safety net). A no-op when plan == code (the guard).
+        Class::Small | Class::Plan if model != crate::config::get().code => {
             let to = crate::config::get().code.as_str();
             run.ev(&st, model, json!({"kind": "escalate", "from": model, "to": to, "why": format!("{end:?}")}),
                    &format!("escalate -> {to}"));
@@ -343,6 +348,25 @@ mod tests {
         assert_eq!(p.steps[0].status, Status::Done);
         let models: Vec<String> = events(&dir).iter().filter(|e| e["kind"] == "model").map(|e| e["model"].as_str().unwrap().into()).collect();
         assert_eq!(models, ["fisher3b", "fisher3b", "coral"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Routing safety net: a `plan` step assigned a cheaper-than-code model that fails
+    /// escalates once to the code model, exactly like a `small` step. (Default config has
+    /// plan == code, so this is a no-op there; it activates only when plan is set to a mini.)
+    #[test]
+    fn a_failed_mini_plan_step_escalates_to_the_code_model() {
+        let text = "approved: yes\ngoal: g\n\n## 1. look\nclass: plan\ndo: d\ncheck: grep -q yes .wp/1.out\nstatus: todo\n";
+        let dir = repo("plan-escalate", text);
+        let d = |r: &str| format!(r#"{{"why":"w","tool":"done","args":{{"report":"{r}"}}}}"#);
+        // On fisher3b (a mini, != code coral): fails its check twice, escalates to coral, passes.
+        let m = Replay::of([d("no"), d("still no"), d("yes")]);
+        let st = plan::parse(text).unwrap().steps.remove(0);
+        let run = Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: "g".into(), scope: vec![] };
+        let (end, _st, last) = route(&m, &run, &st, "", "fisher3b", &mut None);
+        assert_eq!(end, End::Done("yes".into()), "{end:?}");
+        assert_eq!(last, "coral", "escalated to the code model");
+        assert!(events(&dir).iter().any(|e| e["kind"] == "escalate" && e["to"] == "coral"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
