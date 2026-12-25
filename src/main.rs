@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLAN: &str = "WORKPLAN.md";
 const RUN_LOG: &str = ".wp/run.jsonl";
-const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n>\n  --model picks the session model: magnesium-max, magnesium, magnesium-o3, magnesium-o1.5, coral, coral-think";
+const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--no-watch] [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n>\n  --model picks the session model: magnesium-max, magnesium, magnesium-o3, magnesium-o1.5, coral, coral-think";
 
 /// Pull `--flag <value>` out of `args` (the first occurrence), returning the value. Leaves
 /// other args in place and order, so `fih --model coral plan "x"` becomes `fih plan "x"`.
@@ -87,8 +87,11 @@ fn main() -> ExitCode {
             .and_then(|log| gateway::Gateway::from_env().map(|g| watch::replay(&g, &log))),
         Some("eval") => {
             let replay = args.iter().position(|a| a == "--replay").and_then(|i| args.get(i + 1));
-            match args.get(1) {
-                Some(t) => eval(t, replay.map(Path::new), true),
+            // --no-watch: run this eval with the watcher off (eval-only; for the compaction A/B,
+            // where an enforcing watcher blocks a long task before it reaches window pressure).
+            let no_watch = args.iter().any(|a| a == "--no-watch");
+            match args.get(1).filter(|t| !t.starts_with("--")) {
+                Some(t) => eval(t, replay.map(Path::new), true, no_watch),
                 None => Err(USAGE.into()),
             }
         }
@@ -166,7 +169,7 @@ pub fn now_ms() -> u64 {
 
 /// One eval task (DESIGN.md topic 6): copy the fixture to a temp folder, `git init`,
 /// run the task's plan live or on recorded replies, grade it, add a row to eval/results.tsv.
-fn eval(task: &str, replay: Option<&Path>, record: bool) -> Result<String, String> {
+fn eval(task: &str, replay: Option<&Path>, record: bool, no_watch: bool) -> Result<String, String> {
     let home = Path::new(HOME);
     // A task is a plan (`<n>.md`, approved) or a prompt for the planner (`<n>.prompt`).
     let plan_file = home.join(format!("eval/tasks/{task}.md"));
@@ -214,9 +217,12 @@ fn eval(task: &str, replay: Option<&Path>, record: bool) -> Result<String, Strin
             let w: Option<Box<dyn exec::Model>> = if verdicts.is_empty() { None } else { Some(Box::new(exec::Replay::of(verdicts))) };
             (Box::new(exec::Replay::from_log(&log)), w, false)
         }
-        None => (Box::new(gateway::Gateway::from_env()?), Some(Box::new(gateway::Gateway::from_env()?)), true),
+        // FIH_NO_CONDENSE=1 runs with the condenser off, for the compaction A/B (a long task
+        // passes with it on, fails with it off). On by default.
+        None => (Box::new(gateway::Gateway::from_env()?), Some(Box::new(gateway::Gateway::from_env()?)),
+                 !std::env::var("FIH_NO_CONDENSE").is_ok_and(|v| v == "1")),
     };
-    let watch_m = w.as_deref();
+    let watch_m = if no_watch { None } else { w.as_deref() };
     let cond_m = if cond { Some(m.as_ref()) } else { None };
     // Task 7 on the device VM: start with no deployed motd, so "nothing ran" can be seen.
     if task == "7" && replay.is_none() {
@@ -494,7 +500,7 @@ mod tests {
     #[test]
     fn eval_task_2_passes_on_replay() {
         if !Path::new(HOME).join("eval").is_dir() { return; } // dev-only: eval corpus isn't shipped
-        let r = eval("2", Some(&Path::new(HOME).join("eval/replays/2.jsonl")), false).unwrap();
+        let r = eval("2", Some(&Path::new(HOME).join("eval/replays/2.jsonl")), false, false).unwrap();
         assert!(r.starts_with("task 2 replay: pass"), "{r}");
         let dir = r.split("run: ").nth(1).unwrap().trim();
         let p = load(Path::new(dir)).unwrap();
@@ -509,7 +515,7 @@ mod tests {
     fn eval_tasks_1_3_4_pass_on_replay() {
         if !Path::new(HOME).join("eval").is_dir() { return; } // dev-only: eval corpus isn't shipped
         for t in ["1", "3", "4", "5", "7", "8"] {
-            let r = eval(t, Some(&Path::new(HOME).join(format!("eval/replays/{t}.jsonl"))), false).unwrap();
+            let r = eval(t, Some(&Path::new(HOME).join(format!("eval/replays/{t}.jsonl"))), false, false).unwrap();
             assert!(r.starts_with(&format!("task {t} replay: pass")), "{r}");
             std::fs::remove_dir_all(r.split("run: ").nth(1).unwrap().trim()).unwrap();
         }
@@ -528,7 +534,7 @@ mod tests {
             c(r#"{"why":"w","tool":"check","args":{}}"#),
             c(r#"{"why":"w","tool":"done","args":{"report":"ok"}}"#),
         ].concat()).unwrap();
-        let e = eval("2", Some(&log), false).unwrap_err();
+        let e = eval("2", Some(&log), false, false).unwrap_err();
         assert!(e.contains("2 replace calls, want 1"), "{e}");
         std::fs::remove_file(&log).unwrap();
     }

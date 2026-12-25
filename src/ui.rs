@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn a_run_renders_and_a_blocked_deploy_gets_a_numbered_box() {
         if !Path::new(crate::HOME).join("eval").is_dir() { return; } // dev-only: eval corpus isn't shipped
-        let r = crate::eval("7", Some(&Path::new(crate::HOME).join("eval/replays/7.jsonl")), false).unwrap();
+        let r = crate::eval("7", Some(&Path::new(crate::HOME).join("eval/replays/7.jsonl")), false, false).unwrap();
         let dir = r.split("run: ").nth(1).unwrap().trim().to_string();
         let (p, ev) = read_state(Path::new(&dir)).unwrap();
         let v = view(&p, &ev, false, 0);
