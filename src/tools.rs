@@ -474,6 +474,13 @@ impl Fence {
         if !cfg!(target_os = "linux") {
             return Ok(None);
         }
+        // Bare-box opt-in (matches `egress`): FIH_ENGAGEMENT_UNFENCED=1 off the fenced VM
+        // runs the engagement with NO fence at all -- trusted lab self-play only.
+        if std::env::var("FIH_ENGAGEMENT_UNFENCED").is_ok_and(|v| v == "1")
+            && !std::path::Path::new("/etc/fih-fenced").exists() {
+            eprintln!("fih: WARNING engagement runs UNFENCED (FIH_ENGAGEMENT_UNFENCED=1) -- no egress fence");
+            return Ok(None);
+        }
         let mut args = vec!["-n".to_string(), FENCE_BIN.into(), "up".into(), gateway_host.into()];
         args.extend(scope.fence_tokens());
         let out = Command::new("sudo").args(&args).output()
