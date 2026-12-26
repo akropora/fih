@@ -404,9 +404,20 @@ fn egress(ctx: &Ctx, cmd: &str) -> Result<Command, String> {
         c.args(["-p", &profile, "bash", "-c", cmd]);
         Ok(c)
     } else if cfg!(target_os = "linux") {
-        if !std::path::Path::new("/etc/fih-fenced").exists() {
+        // The fenced fih VM carries /etc/fih-fenced. On a bare box an engagement's `run`
+        // normally refuses (no kernel containment). FIH_ENGAGEMENT_UNFENCED=1 is an explicit
+        // opt-in to run it anyway with NO containment -- trusted lab self-play only (the
+        // fih fight benchmark). It is honored only here, inside a declared engagement.
+        let fenced = std::path::Path::new("/etc/fih-fenced").exists();
+        let unfenced = std::env::var("FIH_ENGAGEMENT_UNFENCED").is_ok_and(|v| v == "1");
+        if !fenced && !unfenced {
             return Err("egress fence: an engagement's `run` needs the fih VM nftables fence \
-                        (marker /etc/fih-fenced absent) -- run inside the fenced fih VM".into());
+                        (marker /etc/fih-fenced absent) -- run inside the fenced fih VM, or set \
+                        FIH_ENGAGEMENT_UNFENCED=1 to run on a bare box with NO containment (trusted lab only)".into());
+        }
+        if !fenced {
+            eprintln!("fih: WARNING engagement egress is UNFENCED (FIH_ENGAGEMENT_UNFENCED=1) -- \
+                       `run` reaches the network with no kernel containment");
         }
         let mut c = Command::new("bash");
         c.args(["-c", cmd]);
@@ -814,6 +825,26 @@ mod tests {
                 assert!(!e.contains("engagement scope"), "{u} is in scope but was gated: {e}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unfenced_engagement_is_opt_in_only() {
+        let (dir, _) = repo("unfenced");
+        std::fs::create_dir_all(dir.join(".fih")).unwrap();
+        std::fs::write(dir.join(".fih/scope.toml"),
+            "[engagement]\nclient = \"Lab\"\nwindow = \"w\"\ntargets = [\"10.0.0.5:8080\"]\n").unwrap();
+        let c = Ctx::new(&dir, vec![], "true", vec![]).unwrap();
+        // In the fenced VM the gate does not apply; this opt-in is only for a bare box.
+        if std::path::Path::new("/etc/fih-fenced").exists() {
+            return;
+        }
+        std::env::remove_var("FIH_ENGAGEMENT_UNFENCED");
+        assert!(egress(&c, "true").unwrap_err().contains("FIH_ENGAGEMENT_UNFENCED"),
+                "a bare-box engagement refuses without the opt-in");
+        std::env::set_var("FIH_ENGAGEMENT_UNFENCED", "1");
+        assert!(egress(&c, "true").is_ok(), "the opt-in lets it run unfenced");
+        std::env::remove_var("FIH_ENGAGEMENT_UNFENCED");
     }
 
     #[test]
