@@ -35,9 +35,26 @@ pub fn names(action: &str, tool: &str) -> bool {
 /// A read step may name `ssh` too: it runs read-only commands only.
 pub fn step_set(class: Class, action: &str) -> Vec<&'static str> {
     let mut v = set(class).to_vec();
+    // `claude` (hand a sub-task to Claude Code) is offered like a fleet tool: a Code/Open
+    // step that names it, and only where the Claude Code CLI is actually installed.
+    if matches!(class, Class::Code | Class::Open) && names(action, "claude") && claude_available() {
+        v.push("claude");
+    }
     let fleet: &[&str] = if matches!(class, Class::Code | Class::Open) { &FLEET } else { &["ssh"] };
     v.extend(fleet.iter().filter(|t| names(action, t)));
     v
+}
+
+/// The Claude Code binary (`FIH_CLAUDE_BIN`, else `claude`).
+fn claude_bin() -> String {
+    std::env::var("FIH_CLAUDE_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "claude".into())
+}
+
+/// Whether Claude Code is installed, checked once. The `claude` tool is hidden otherwise,
+/// so the model is never offered a tool the machine cannot run (the Linux fleet boxes).
+fn claude_available() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| Command::new(claude_bin()).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
 }
 
 /// The tools each class of step sees, before fleet tools. `ask` is in no set: it is
@@ -208,6 +225,7 @@ pub fn call(ctx: &mut Ctx, tool: &str, args: &Value) -> Result<Out, String> {
         "commit" => commit(ctx, args.get("paths"), s(args, "msg")?),
         "fetch" => fetch(ctx, s(args, "url")?),
         "deploy" => deploy(ctx, s(args, "device")?),
+        "claude" => claude(ctx, s(args, "task")?),
         _ => Err(format!("unknown tool `{tool}`")),
     }
 }
@@ -328,6 +346,25 @@ fn run(ctx: &Ctx, cmd: &str) -> Result<Out, String> {
     c.current_dir(&ctx.root);
     let (code, out) = run_cmd(&mut c, ctx.timeout, KEEP_HEAD);
     Ok(Out::Text(labelled(&code, &out)))
+}
+
+/// The permission mode fih launches Claude Code with. `acceptEdits` gives the full edit
+/// access the user asked for -- Claude Code applies file edits without prompting -- while
+/// leaving its own checks on other actions in place. Override with `FIH_CLAUDE_PERM`
+/// (the user's own choice, e.g. to widen or to `plan`); timeout `FIH_CLAUDE_TIMEOUT` (s).
+const CLAUDE_PERM: &str = "acceptEdits";
+
+/// Hand a whole sub-task to Claude Code (`claude -p`) in the repo and return its final
+/// report -- magnesium steering Claude Code. Claude Code does its own reads, edits and
+/// commands under `CLAUDE_PERM`, so this does NOT go through `run`'s offline sandbox:
+/// network and repo writes are the point. The task text is the model's, not the user's.
+fn claude(ctx: &Ctx, task: &str) -> Result<Out, String> {
+    let perm = std::env::var("FIH_CLAUDE_PERM").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| CLAUDE_PERM.into());
+    let secs = std::env::var("FIH_CLAUDE_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
+    let mut c = Command::new(claude_bin());
+    c.current_dir(&ctx.root).args(["-p", task, "--permission-mode", &perm]);
+    let (code, out) = run_cmd(&mut c, Duration::from_secs(secs), KEEP_HEAD.max(4000));
+    Ok(Out::Text(labelled(&code, out.trim())))
 }
 
 /// macOS: every outbound IP connection is denied except to localhost.
@@ -728,6 +765,18 @@ mod tests {
     fn rejects(r: Result<Out, String>, why: &str) {
         let e = r.expect_err("the guard should reject");
         assert!(e.contains(why), "`{e}` lacks `{why}`");
+    }
+
+    #[test]
+    fn claude_tool_only_when_a_code_step_names_it() {
+        // Not named: never offered, whatever the machine has.
+        assert!(!step_set(Class::Code, "edit src/main.rs to add a flag").contains(&"claude"));
+        assert!(!step_set(Class::Small, "read the config").contains(&"claude"));
+        // Named in a code step: offered exactly when the Claude Code CLI is installed.
+        assert_eq!(step_set(Class::Code, "use claude to make the tests pass").contains(&"claude"),
+                   claude_available());
+        // A read/plan step never gets it, even if it says the word.
+        assert!(!step_set(Class::Plan, "use claude somehow").contains(&"claude"));
     }
 
     /// Off Linux (the dev Macs), raising the fence is a no-op: Ok(None), no sudo shell-out.

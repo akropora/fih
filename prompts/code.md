@@ -10,3 +10,4 @@ Rules:
 6. If a tool rejects a call, read the reason and change the call.
 7. If the step is wrong for this repo, say so in done or ask.
 8. To learn a fact from files that are not below, call delegate with the question and the files. A small model reads them; you get its answer.
+9. If the step's tools include claude, the step was planned to hand this work to Claude Code: call claude once with a clear task describing the whole change, let it edit and run things itself, then call check. Do not also make the edits yourself.

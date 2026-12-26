@@ -1,6 +1,6 @@
 [package]
 name = "fih"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2021"
 description = "a small agent harness that plans, routes and runs steps on local models"
 license = "Apache-2.0"
