@@ -128,7 +128,7 @@ impl Ctx {
                  check_passed: false, ssh_writes: true, engagement })
     }
 
-    /// A path the model named, inside `root`: no absolute path, no `..`, no symlink out.
+    /// A path the model may WRITE, inside `root`: no absolute path, no `..`, no symlink out.
     fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
         let p = Path::new(rel);
         if rel.is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -145,6 +145,18 @@ impl Ctx {
             return Err(format!("path `{rel}` leaves the repo"));
         }
         Ok(full)
+    }
+
+    /// A path the model may READ (`read`/`grep`/`list`). Unlike `resolve`, an absolute path
+    /// or one with `..` is allowed: the read-only tools may reach anywhere on the host, so
+    /// a task can inspect the OS, `/proc`, config outside the tree, etc. Writes still go
+    /// through `resolve`/`in_scope`, so nothing outside the repo can be changed.
+    fn resolve_read(&self, rel: &str) -> Result<PathBuf, String> {
+        if rel.is_empty() {
+            return Err("path is empty".into());
+        }
+        let p = Path::new(rel);
+        Ok(if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) })
     }
 
     fn in_scope(&self, rel: &str) -> Result<PathBuf, String> {
@@ -201,7 +213,7 @@ pub fn call(ctx: &mut Ctx, tool: &str, args: &Value) -> Result<Out, String> {
 }
 
 fn read(ctx: &mut Ctx, rel: &str, from: usize, lines: usize) -> Result<Out, String> {
-    let path = ctx.resolve(rel)?;
+    let path = ctx.resolve_read(rel)?;
     // A missing file is usually a create step reading what it should write. Say that, instead
     // of a raw "No such file or directory", so the model writes it rather than orienting with ls.
     if !path.exists() {
@@ -222,7 +234,7 @@ fn read(ctx: &mut Ctx, rel: &str, from: usize, lines: usize) -> Result<Out, Stri
 }
 
 fn grep(ctx: &Ctx, pattern: &str, rel: &str) -> Result<Out, String> {
-    ctx.resolve(rel)?;
+    ctx.resolve_read(rel)?;
     let mut c = Command::new("grep");
     c.args(["-rnIE", "--exclude-dir=.git", "--", pattern, rel]).current_dir(&ctx.root);
     let (code, out) = run_cmd(&mut c, ctx.timeout, 256 * 1024);
@@ -256,7 +268,7 @@ fn list(ctx: &Ctx, rel: &str) -> Result<Out, String> {
             }
         }
     }
-    let path = ctx.resolve(rel)?;
+    let path = ctx.resolve_read(rel)?;
     let mut out = Vec::new();
     walk(&path, "", 1, &mut out);
     if out.len() > LIST_CAP {
@@ -803,12 +815,15 @@ mod tests {
     }
 
     #[test]
-    fn paths_stay_in_the_repo() {
+    fn reads_reach_the_host_but_writes_stay_in_the_repo() {
         let (d, mut c) = repo("paths");
-        rejects(call(&mut c, "read", &json!({"path": "../etc/passwd"})), "without `..`");
-        rejects(call(&mut c, "read", &json!({"path": "/etc/passwd"})), "relative");
+        // Read-only tools may reach anywhere on the host (absolute paths), so a task can
+        // inspect the OS, /proc, config outside the tree.
+        assert!(call(&mut c, "read", &json!({"path": "/etc/passwd"})).is_ok());
+        // Writes stay confined to the repo: an absolute path, or one that escapes via a
+        // symlink, is rejected.
         std::os::unix::fs::symlink("/etc", d.join("out")).unwrap();
-        rejects(call(&mut c, "read", &json!({"path": "out/passwd"})), "leaves the repo");
+        rejects(call(&mut c, "write", &json!({"path": "/etc/x", "text": "x"})), "must be relative");
         rejects(call(&mut c, "write", &json!({"path": "out/x", "text": "x"})), "leaves the repo");
     }
 

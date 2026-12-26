@@ -117,12 +117,12 @@ pub fn parse(text: &str) -> Result<Config, String> {
 
 /// The config, read once. Tests use the homelab fleet's values, so recorded runs replay.
 /// The model tags `fih --model <name>` accepts, in rough order best-first. These are the
-/// product's served tags (coral-think is its own tag; magnesium-max is held off
-/// `/v1/models` and reached only by a research key), so the set is static, not read
-/// from the gateway. Renamed at the Dec-20 launch: fisher3b/fisher1.5b became
-/// magnesium-o3/magnesium-o1.5, the static research tag magnesium became magnesium-max.
+/// gateway's currently served tags (magnesium-max is held off `/v1/models` and reached
+/// only by an admin/research key, but is callable), so the set is static, not read from
+/// the gateway. The coral line and fisher-api were retired at the Dec-20 launch;
+/// fisher3b/fisher1.5b became magnesium-o3/magnesium-o1.5.
 pub const MODELS: &[&str] = &[
-    "magnesium-max", "magnesium", "magnesium-o3", "magnesium-o1.5", "coral", "coral-think", "fisher-api",
+    "magnesium-max", "magnesium-o3", "magnesium-o1.5",
 ];
 
 /// True if `name` is a model `fih --model` accepts.
@@ -354,8 +354,8 @@ mod tests {
 
     #[test]
     fn model_flag_names_are_known_and_override_plan_and_code() {
-        assert!(is_model("magnesium-max") && is_model("magnesium-o3") && is_model("coral-think") && is_model("magnesium-o1.5"));
-        assert!(!is_model("gpt-4") && !is_model("coral-ablit") && !is_model(""));
+        assert!(is_model("magnesium-max") && is_model("magnesium-o3") && is_model("magnesium-o1.5"));
+        assert!(!is_model("gpt-4") && !is_model("coral") && !is_model("coral-think") && !is_model("fisher-api") && !is_model(""));
         // --model forces plan and code to the one tag; read pool and watcher are untouched.
         let mut c = parse("[models]\ncode = \"coral\"\nsmall = [\"fisher3b\"]\n").unwrap();
         std::env::set_var("FIH_MODEL", "magnesium");

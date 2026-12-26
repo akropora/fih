@@ -9,6 +9,7 @@ mod planner;
 mod router;
 mod tools;
 mod ui;
+mod update;
 mod watch;
 
 use serde_json::Value;
@@ -19,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLAN: &str = "WORKPLAN.md";
 const RUN_LOG: &str = ".wp/run.jsonl";
-const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--no-watch] [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n>\n  --model picks the session model: magnesium-max, magnesium, magnesium-o3, magnesium-o1.5, coral, coral-think";
+const USAGE: &str = "usage: fih [--model <name>] (a session here) | fih --vm (a session in the sandbox VM) | fih login | fih plan [/skill] <prompt> | fih ui | fih status | fih go | fih eval <task> [--no-watch] [--replay <run.jsonl>] | fih watch <run.jsonl> | fih approve <n> | fih update | fih --version\n  --model picks the session model: magnesium-max, magnesium-o3, magnesium-o1.5";
 
 /// Pull `--flag <value>` out of `args` (the first occurrence), returning the value. Leaves
 /// other args in place and order, so `fih --model coral plan "x"` becomes `fih plan "x"`.
@@ -49,6 +50,8 @@ fn main() -> ExitCode {
     }
     let res = match args.first().map(String::as_str) {
         None => ui::session(Path::new(".")),
+        Some("--version") | Some("-V") => Ok(format!("fih {}\n", update::VERSION)),
+        Some("update") => update::self_update().map(|v| format!("updated to fih {v}; restart fih to use it.\n")),
         Some("--vm") => vm(),
         Some("login") => login(),
         // The session runs the planner as a child: no TUI, the outcome in its log.

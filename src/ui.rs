@@ -314,7 +314,8 @@ pub fn draw(f: &mut Frame, v: &View, scroll: usize) {
     f.render_widget(para.scroll((top.min(u16::MAX as usize) as u16, 0)), main);
     if let Some(a) = &v.ask {
         let (title, opts) = choices(a);
-        let body: Vec<Line> = opts.iter().enumerate().map(|(i, o)| Line::from(format!(" {}. {o}", i + 1))).collect();
+        let body: Vec<Line> = opts.iter().enumerate()
+            .map(|(i, o)| Line::from(format!(" {}. {o}{}", i + 1, if i == 0 { "   (Enter)" } else { "" }))).collect();
         f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false })
             .block(Block::default().borders(Borders::ALL).title(format!(" {title} ")).border_style(Style::default().fg(Color::Yellow))), ask);
     } else if let Some((input, cur)) = &v.input {
@@ -541,10 +542,12 @@ impl Edit {
 }
 
 /// The session's own commands; any other `/name` is a skill.
-const COMMANDS: [(&str, &str); 7] = [
+const COMMANDS: [(&str, &str); 9] = [
     ("/help", "this list"),
     ("/skills", "the skills, with what each is for"),
     ("/usage", "your gateway usage, last 30 days"),
+    ("/update", "update fih to the latest published version"),
+    ("/model", "show the model, or `/model <name>` to switch it for new turns"),
     ("/go", "run (or resume) the current plan"),
     ("/clear", "start a fresh session: the planner forgets the earlier turns"),
     ("/exit", "quit (Ctrl-C too)"),
@@ -631,6 +634,24 @@ fn usage_lines() -> Vec<Line<'static>> {
     legend.push(dim("more".into()));
     out.push(Line::from(legend));
     out
+}
+
+/// `/model` with no argument: the current model and the tags you can switch to (the same
+/// set `fih --model` accepts). Switching sets FIH_MODEL, which the plan/go children inherit.
+fn current_model() -> String {
+    std::env::var("FIH_MODEL").ok().filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::config::get().plan.clone())
+}
+
+fn model_lines(cur: &str) -> Vec<Line<'static>> {
+    let mut l = vec![Line::from(""), Line::from(Span::styled("Model (plan + code, for new turns)",
+                                                             Style::default().add_modifier(Modifier::BOLD)))];
+    l.extend(crate::config::MODELS.iter().map(|m| {
+        let (mark, style) = if *m == cur { ("● ", Style::default().fg(Color::Cyan)) } else { ("  ", Style::default()) };
+        Line::from(Span::styled(format!("{mark}{m}"), style))
+    }));
+    l.push(Line::from(dim("  /model <name> to switch; read steps and the watcher keep their pool".into())));
+    l
 }
 
 fn completions(input: &str, skills: &[(String, String)]) -> Vec<String> {
@@ -782,6 +803,17 @@ pub fn session(dir: &Path) -> Result<String, String> {
     // Up/Down: a position in the history; None is the line being typed.
     let mut hist: Option<usize> = None;
     let mut started = Instant::now();
+    // Check for a newer published fih off the main thread, so a dead origin never delays
+    // the session. When set, the header shows a one-line banner and `/update` installs it.
+    let update_v: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    {
+        let slot = update_v.clone();
+        std::thread::spawn(move || {
+            if let Some(v) = crate::update::update_available() {
+                *slot.lock().unwrap() = Some(v);
+            }
+        });
+    }
     let res = loop {
         let width = term.size().map_or(100, |s| s.width as usize);
         let now = crate::now_ms();
@@ -789,6 +821,10 @@ pub fn session(dir: &Path) -> Result<String, String> {
         let skills = crate::config::skills(dir);
         let mut lines = vec![Line::from(Span::styled(format!("fih · {}", dir.display()), Style::default().add_modifier(Modifier::BOLD))),
                              Line::from(dim(format!("Type a request: it is planned, shown to you, then run. /help for commands, {} skills.", skills.len())))];
+        if let Some(v) = update_v.lock().unwrap().clone() {
+            lines.push(Line::from(Span::styled(format!("↑ fih {v} is available — type /update to install it"),
+                                               Style::default().fg(Color::Yellow))));
+        }
         for t in turns(dir) {
             lines.extend(read_turn(&t, width));
         }
@@ -848,6 +884,11 @@ pub fn session(dir: &Path) -> Result<String, String> {
                 note = choose(dir, v.ask.as_ref().unwrap(), c as u8 - b'0', &mut go, &mut term).err().unwrap_or_default();
                 paste(true);
             }
+            // Enter on an empty line takes the first option (approve/run), same as `1`.
+            KeyCode::Enter if v.ask.is_some() && input.is_empty() => {
+                note = choose(dir, v.ask.as_ref().unwrap(), 1, &mut go, &mut term).err().unwrap_or_default();
+                paste(true);
+            }
             KeyCode::Esc if !input.is_empty() => input.set(""),
             KeyCode::Esc if !idle => {
                 stop(&mut planner);
@@ -882,6 +923,20 @@ pub fn session(dir: &Path) -> Result<String, String> {
                     "/help" => local = help_lines(&skills, true),
                     "/skills" => local = help_lines(&skills, false),
                     "/usage" => local = usage_lines(),
+                    "/update" => {
+                        note = match crate::update::self_update() {
+                            Ok(v) => { *update_v.lock().unwrap() = None; format!("updated to fih {v}; quit and start fih again to use it") }
+                            Err(e) => e,
+                        };
+                    }
+                    "/model" => match req.split_whitespace().nth(1) {
+                        None => local = model_lines(&current_model()),
+                        Some(m) if crate::config::is_model(m) => {
+                            std::env::set_var("FIH_MODEL", m);
+                            note = format!("model set to {m} for new turns");
+                        }
+                        Some(m) => note = format!("no model {m}; /model lists them"),
+                    },
                     _ if !idle => {
                         note = "wait for this turn to finish, or Esc to interrupt it".into();
                         continue;
@@ -1074,6 +1129,15 @@ mod tests {
         e.key(KeyCode::Char('u'), c);
         assert!(e.is_empty());
         assert!(!e.key(KeyCode::Enter, n), "Enter is not an editing key");
+    }
+
+    #[test]
+    fn model_command_lists_tags_and_marks_one() {
+        assert_eq!(completions("/mo", &[]), ["/model"]);
+        let l: Vec<String> = model_lines(crate::config::MODELS[0]).iter().map(|x| x.to_string()).collect();
+        assert!(crate::config::MODELS.iter().all(|m| l.iter().any(|x| x.contains(m))), "every --model tag offered: {l:?}");
+        // The current model is the one marked.
+        assert_eq!(l.iter().filter(|x| x.starts_with("● ")).count(), 1, "{l:?}");
     }
 
     #[test]
