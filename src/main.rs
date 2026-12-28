@@ -129,18 +129,7 @@ fn login() -> Result<String, String> {
     std::io::stderr().flush().ok();
     let mut key = String::new();
     std::io::stdin().lock().read_line(&mut key).map_err(|e| e.to_string())?;
-    let key = key.trim();
-    if key.is_empty() {
-        return Err("no key entered".into());
-    }
-    let path = config::key_path();
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-    }
-    std::fs::write(&path, format!("{key}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
-    Ok(format!("key saved to {} (0600). fih uses it automatically.\n", path.display()))
+    config::save_key(&key).map(|m| format!("{m}. fih uses it automatically.\n"))
 }
 
 fn load(dir: &Path) -> Result<plan::Plan, String> {

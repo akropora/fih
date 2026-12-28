@@ -17,6 +17,19 @@ fn http_timeout() -> Duration {
     )
 }
 
+/// A plain-language cause and what to try, appended to a gateway error so every surface
+/// (the TUI turn, the CLI, the logs) explains it. Empty when the bare code says enough.
+fn status_hint(code: u16) -> &'static str {
+    match code {
+        524 => ": the gateway waited too long for the model and gave up — a model is likely cold-loading. Wait a moment and send it again.",
+        504 => ": the gateway timed out waiting for the model. Wait a moment and retry.",
+        502 | 503 => ": the model host is down or restarting. Try again shortly.",
+        500 => ": the gateway hit an internal error. Retry; if it keeps up, the model host may be wedged.",
+        429 => ": too many requests in flight for your key. Wait a few seconds and retry.",
+        _ => "",
+    }
+}
+
 pub struct Gateway {
     url: String,
     key: String,
@@ -94,8 +107,8 @@ impl Gateway {
                 let t = resp.into_string().map_err(|e| format!("gateway reply unreadable: {e}"))?;
                 serde_json::from_str(&t).map_err(|e| format!("gateway reply was not JSON: {e}"))
             }
-            Err(ureq::Error::Status(code, _)) => Err(format!("gateway answered {code}")),
-            Err(ureq::Error::Transport(t)) => Err(format!("gateway unreachable: {t}")),
+            Err(ureq::Error::Status(code, _)) => Err(format!("gateway answered {code}{}", status_hint(code))),
+            Err(ureq::Error::Transport(t)) => Err(format!("gateway unreachable: {t}. Check your network/DNS and that the gateway URL is right.")),
         }
     }
 
@@ -116,7 +129,7 @@ impl Gateway {
                 return Err(GwError::Fatal("gateway answered 401: the key is wrong; all calls stop".into()));
             }
             // 429: the key's `inflight` cap; wait and try once more.
-            Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => return Err(GwError::Retry(format!("gateway answered {code}"))),
+            Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => return Err(GwError::Retry(format!("gateway answered {code}{}", status_hint(code)))),
             // 403: the key does not unlock this model. Name it and point at the shop.
             Err(ureq::Error::Status(403, _)) => {
                 let m = body["model"].as_str().unwrap_or("that model");
@@ -128,7 +141,7 @@ impl Gateway {
                 let b: String = resp.into_string().unwrap_or_default().chars().take(200).collect();
                 return Err(GwError::Fatal(if b.is_empty() { format!("gateway answered {code}") } else { format!("gateway answered {code}: {b}") }));
             }
-            Err(ureq::Error::Transport(t)) => return Err(GwError::Retry(format!("gateway unreachable: {t}"))),
+            Err(ureq::Error::Transport(t)) => return Err(GwError::Retry(format!("gateway unreachable: {t}. Check your network/DNS and that the gateway URL is right."))),
         };
         let v: Value = serde_json::from_str(&text).map_err(|_| GwError::Retry("gateway reply was not JSON".into()))?;
         let msg = &v["choices"][0]["message"];
@@ -187,6 +200,13 @@ mod tests {
         ]);
         let r = Gateway::new(&url, "k").unwrap().chat("magnesium-o1.5", &[], None, 100, true).unwrap();
         assert_eq!(r.content, "{}");
+    }
+
+    #[test]
+    fn status_hints_explain_the_common_codes() {
+        assert!(status_hint(524).contains("cold-loading"));
+        assert!(status_hint(429).contains("in flight"));
+        assert!(status_hint(400).is_empty(), "a 400 carries its own body, no canned hint");
     }
 
     #[test]

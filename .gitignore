@@ -1,4 +1,6 @@
 target/
 .env
+.wp/
+WORKPLAN.md
 /dist/
 .DS_Store

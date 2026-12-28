@@ -264,15 +264,23 @@ fn ask_of(p: &Plan) -> Option<Ask> {
 
 fn status_text(p: Option<&Plan>, events: &[Value], work: &str, keys: &str, now: u64) -> String {
     let ctx = events.iter().rev().find(|e| e["kind"] == "model").and_then(|e| e["tokens_in"].as_u64()).unwrap_or(0);
-    // The serial model loaded last (config `serial`): the one a switch would unload.
-    let serial = &crate::config::get().serial;
-    let m1 = events.iter().rev().filter(|e| e["kind"] == "model").find_map(|e| e["model"].as_str().filter(|m| serial.iter().any(|s| s == m))).unwrap_or("-");
+    // What the session is driving with: the /model (or --model) override wins, so a switch
+    // shows at once; else the serial model actually seen running (the one a switch would
+    // unload); else the configured code model. A gateway setup has no serial pool, so without
+    // this a /model switch to e.g. magnesium-max left the line showing "-".
+    let cfg = crate::config::get();
+    let serial = &cfg.serial;
+    let m1: String = std::env::var("FIH_MODEL").ok().filter(|s| !s.is_empty())
+        .or_else(|| events.iter().rev().filter(|e| e["kind"] == "model")
+            .find_map(|e| e["model"].as_str().filter(|m| serial.iter().any(|s| s == m)).map(String::from)))
+        .unwrap_or_else(|| if cfg.code.is_empty() { "-".into() } else { cfg.code.clone() });
     let work = match p {
         Some(p) if work == "idle" && p.approved && p.steps.iter().all(|s| s.status == Status::Done) => "finished, all steps done",
         _ => work,
     };
     let mark = if work == "idle" || work.starts_with("finished") { "·" } else { spin(now) };
-    format!(" {mark} {work} │ ctx {ctx} tok │ loaded {m1} │ {keys} ")
+    let auto = if std::env::var("FIH_WATCH_SHADOW").is_ok_and(|v| v == "1") { " │ auto" } else { "" };
+    format!(" {mark} {work} │ ctx {ctx} tok │ loaded {m1}{auto} │ {keys} ")
 }
 
 /// The viewer's screen, from the plan and the run log at time `now` (ms). Pure: the
@@ -542,14 +550,17 @@ impl Edit {
 }
 
 /// The session's own commands; any other `/name` is a skill.
-const COMMANDS: [(&str, &str); 9] = [
+const COMMANDS: [(&str, &str); 12] = [
     ("/help", "this list"),
     ("/skills", "the skills, with what each is for"),
     ("/usage", "your gateway usage, last 30 days"),
+    ("/login", "save a new gateway key, `/login <key>` (new turns use it)"),
     ("/update", "update fih to the latest published version"),
     ("/model", "show the model, or `/model <name>` to switch it for new turns"),
+    ("/auto", "trusted session: stop asking to approve edits and commands (deploy and ssh changes still ask)"),
     ("/go", "run (or resume) the current plan"),
     ("/clear", "start a fresh session: the planner forgets the earlier turns"),
+    ("/resume", "bring back the session cleared most recently"),
     ("/exit", "quit (Ctrl-C too)"),
     ("/quit", "quit"),
 ];
@@ -709,6 +720,38 @@ pub fn archive(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `/resume`, the inverse of `/clear`: fold the current turn in, tuck any live turns aside,
+/// then restore the session cleared most recently (the newest `.wp/cleared-*`) to `.wp/turns`,
+/// so the planner sees those turns again.
+fn resume(dir: &Path) -> Result<String, String> {
+    let wp = dir.join(".wp");
+    let mut cleared: Vec<PathBuf> = std::fs::read_dir(&wp).into_iter().flatten().flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cleared-")))
+        .collect();
+    cleared.sort(); // cleared-<now_ms>, fixed-width millis: lexicographic == oldest-first
+    let Some(snap) = cleared.pop() else {
+        return Err("nothing to resume: no cleared session".into());
+    };
+    archive(dir)?;
+    let turns = dir.join(TURNS);
+    if turns.exists() {
+        std::fs::rename(&turns, wp.join(format!("cleared-{}", crate::now_ms()))).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&snap, &turns).map_err(|e| e.to_string())?;
+    Ok("resumed the session cleared most recently; the planner sees those turns again".into())
+}
+
+/// Red for a line that reports a gateway or transport failure, so errors stand out.
+fn error_style(line: &str) -> Style {
+    let l = line.to_ascii_lowercase();
+    if l.contains("gateway answered") || l.contains("gateway unreachable") || l.contains("gateway reply") {
+        Style::default().fg(Color::Red)
+    } else {
+        Style::default()
+    }
+}
+
 /// One turn's lines: the request, then its plan's steps, or the planner's last words.
 fn turn_lines(prompt: &str, plan: Option<&Plan>, events: &[Value], plan_log: &str, discarded: bool, interrupted: bool,
               width: usize, live: Option<u64>) -> Vec<Line<'static>> {
@@ -727,8 +770,10 @@ fn turn_lines(prompt: &str, plan: Option<&Plan>, events: &[Value], plan_log: &st
             // No plan: the planner declined or failed. Its last lines say why.
             let tail: Vec<&str> = plan_log.lines().filter(|l| !l.starts_with("fih: planning")).collect();
             for l in tail.iter().rev().take(4).rev() {
-                for w in wrap(l.trim_start_matches("fih: "), width.saturating_sub(2)) {
-                    lines.push(Line::from(format!("  {w}")));
+                let text = l.trim_start_matches("fih: ");
+                let style = error_style(text);
+                for w in wrap(text, width.saturating_sub(2)) {
+                    lines.push(Line::from(Span::styled(format!("  {w}"), style)));
                 }
             }
         }
@@ -923,6 +968,14 @@ pub fn session(dir: &Path) -> Result<String, String> {
                     "/help" => local = help_lines(&skills, true),
                     "/skills" => local = help_lines(&skills, false),
                     "/usage" => local = usage_lines(),
+                    "/login" => {
+                        let k = req.strip_prefix("/login").unwrap_or("").trim();
+                        note = if k.is_empty() {
+                            "usage: /login <paste-your-key>".into()
+                        } else {
+                            crate::config::save_key(k).map_or_else(|e| e, |m| format!("{m}; new turns use it"))
+                        };
+                    }
                     "/update" => {
                         note = match crate::update::self_update() {
                             Ok(v) => { *update_v.lock().unwrap() = None; format!("updated to fih {v}; quit and start fih again to use it") }
@@ -937,6 +990,18 @@ pub fn session(dir: &Path) -> Result<String, String> {
                         }
                         Some(m) => note = format!("no model {m}; /model lists them"),
                     },
+                    // Trusted session: run the watcher in shadow (log, never block), so edits and
+                    // commands stop raising the approval box. Deploy and ssh changes still ask
+                    // (tools.rs returns Out::Approve for those, independent of the watcher).
+                    "/auto" => {
+                        let on = !std::env::var("FIH_WATCH_SHADOW").is_ok_and(|v| v == "1");
+                        std::env::set_var("FIH_WATCH_SHADOW", if on { "1" } else { "0" });
+                        note = if on {
+                            "auto on: new turns run without asking to approve edits/commands (deploy and ssh changes still ask). /auto again to turn off".into()
+                        } else {
+                            "auto off: edits and commands ask for approval again".into()
+                        };
+                    }
                     _ if !idle => {
                         note = "wait for this turn to finish, or Esc to interrupt it".into();
                         continue;
@@ -947,6 +1012,10 @@ pub fn session(dir: &Path) -> Result<String, String> {
                             true => std::fs::rename(dir.join(TURNS), &to).map_err(|e| e.to_string()),
                             false => Ok(()),
                         }).map_or_else(|e| e, |_| "cleared: the planner starts fresh".into());
+                        local.clear();
+                    }
+                    "/resume" => {
+                        note = resume(dir).map_or_else(|e| e, |m| m);
                         local.clear();
                     }
                     "/go" => match &cur {
@@ -1134,6 +1203,7 @@ mod tests {
     #[test]
     fn model_command_lists_tags_and_marks_one() {
         assert_eq!(completions("/mo", &[]), ["/model"]);
+        assert_eq!(completions("/au", &[]), ["/auto"]);
         let l: Vec<String> = model_lines(crate::config::MODELS[0]).iter().map(|x| x.to_string()).collect();
         assert!(crate::config::MODELS.iter().all(|m| l.iter().any(|x| x.contains(m))), "every --model tag offered: {l:?}");
         // The current model is the one marked.
@@ -1143,7 +1213,7 @@ mod tests {
     #[test]
     fn slash_completions_and_help() {
         let sk = vec![("review".to_string(), "find bugs".to_string()), ("explain".to_string(), "e".to_string())];
-        assert_eq!(completions("/re", &sk), ["/review"]);
+        assert_eq!(completions("/re", &sk), ["/resume", "/review"]);
         assert_eq!(completions("/", &sk).len(), COMMANDS.len() + 2);
         assert!(completions("/review a.py", &sk).is_empty() && completions("fix", &sk).is_empty());
         let h: Vec<String> = help_lines(&sk, true).iter().map(|l| l.to_string()).collect();
@@ -1207,5 +1277,27 @@ mod tests {
         assert!(t.contains(&"  Out of scope for fih plan: use aes-gcm".to_string()), "{t:?}");
         assert_eq!(crate::planner::history(&dir), "- You asked: fix the slug\n  Goal: fix slug\n  1. fix: done; joined with -\n- You asked: write a cipher\n  (no plan)\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_restores_the_most_recently_cleared_session() {
+        let dir = std::env::temp_dir().join(format!("fih-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Two cleared snapshots, each holding one turn; the newer must win.
+        std::fs::create_dir_all(dir.join(".wp/cleared-100/1")).unwrap();
+        std::fs::write(dir.join(".wp/cleared-100/1/prompt.txt"), "old turn").unwrap();
+        std::fs::create_dir_all(dir.join(".wp/cleared-200/1")).unwrap();
+        std::fs::write(dir.join(".wp/cleared-200/1/prompt.txt"), "newer turn").unwrap();
+        resume(&dir).unwrap();
+        assert_eq!(turns(&dir), [dir.join(".wp/turns/1")], "restored into .wp/turns");
+        assert_eq!(std::fs::read_to_string(dir.join(".wp/turns/1/prompt.txt")).unwrap(), "newer turn");
+        assert!(!dir.join(".wp/cleared-200").exists(), "the restored snapshot is consumed");
+        assert!(dir.join(".wp/cleared-100").exists(), "the older snapshot is left for a later /resume");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A dir with nothing cleared has nothing to resume.
+        let empty = std::env::temp_dir().join(format!("fih-resume-empty-{}", std::process::id()));
+        std::fs::create_dir_all(empty.join(".wp")).unwrap();
+        assert!(resume(&empty).is_err());
+        std::fs::remove_dir_all(&empty).unwrap();
     }
 }

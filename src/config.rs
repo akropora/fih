@@ -70,6 +70,39 @@ fn default_key() -> String {
     std::fs::read_to_string(key_path()).unwrap_or_default()
 }
 
+/// Where a pasted key is written: `$FIH_KEY_FILE`, else the config's `[endpoint] key_file`,
+/// else `key_path()`. So `fih login` and `/login` write where `parse()` will read the key,
+/// even when `key_file` points somewhere other than the default.
+pub fn key_file_path() -> PathBuf {
+    if let Some(f) = std::env::var("FIH_KEY_FILE").ok().filter(|s| !s.is_empty()) {
+        return expand(&f);
+    }
+    if let Some(f) = std::fs::read_to_string(path()).ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| str_of(&t, "endpoint", "key_file"))
+    {
+        return expand(&f);
+    }
+    key_path()
+}
+
+/// Save a pasted gateway key to `key_file_path()` (0600), creating the dir. Shared by
+/// `fih login` and the `/login` command. The key never reaches a log line.
+pub fn save_key(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("no key entered".into());
+    }
+    let path = key_file_path();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    std::fs::write(&path, format!("{key}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
+    Ok(format!("key saved to {} (0600)", path.display()))
+}
+
 /// `~/x` to `$HOME/x`.
 fn expand(p: &str) -> PathBuf {
     match p.strip_prefix("~/") {

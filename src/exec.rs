@@ -148,7 +148,9 @@ pub fn validate(content: &str, set: &[&str]) -> Result<(String, String, Value), 
     }
     let args = v.get("args").filter(|a| a.is_object()).ok_or("`args` (an object) is missing")?;
     for (k, ty) in shape(tool) {
-        let ok = match (*ty, args.get(*k)) {
+        // A local model often sends an omitted optional arg as JSON null, not absent;
+        // treat null the same as missing so `read{path}` with "from":null is not refused.
+        let ok = match (*ty, args.get(*k).filter(|v| !v.is_null())) {
             (_, None) => optional(tool).contains(k),
             ("string", Some(a)) => a.is_string(),
             ("integer", Some(a)) => a.is_u64(),
@@ -300,6 +302,11 @@ fn delegate(m: &dyn Model, run: &Run, st: &Step, args: &Value) -> Result<Out, St
     }
 }
 
+/// The model typed the check *tool*'s name as a shell command.
+fn is_check_shell(cmd: &str) -> bool {
+    matches!(cmd.trim(), "check" | "./check" | "make check")
+}
+
 fn step_loop(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, said: &mut Vec<String>) -> End {
     let small = matches!(st.class, Class::Small | Class::Plan);
     let mut check_fails = 0;
@@ -438,6 +445,12 @@ fn step_loop(m: &dyn Model, run: &Run, st: &Step, needs: &str, model: &str, said
                 continue;
             }
         };
+        // A model sometimes runs the word "check" as a shell command, meaning this step's
+        // check tool (seen live: magnesium -> watcher blocked "check command does not exist").
+        // Route it to the check tool instead of shelling out and asking approval.
+        let (tool, args) = if tool == "run" && is_check_shell(args["cmd"].as_str().unwrap_or("")) {
+            ("check".to_string(), json!({}))
+        } else { (tool, args) };
         if tool == "replace" || tool == "write" {
             whole.retain(|w| Some(w.as_str()) != args["path"].as_str());
         }
@@ -506,11 +519,19 @@ mod tests {
         assert!(validate(r#"{"why":"w","tool":"read","args":{"path":"a","from":"1","lines":5}}"#, set).unwrap_err().contains("`from`"));
         // Optional args (tools.rs defaults them) may be omitted: the natural read/grep/list call.
         assert!(validate(r#"{"why":"w","tool":"read","args":{"path":"a"}}"#, set).is_ok());
+        // ...including when the model sends the omitted arg as JSON null (seen live: magnesium).
+        assert!(validate(r#"{"why":"w","tool":"read","args":{"path":"a","from":null,"lines":50}}"#, set).is_ok());
         assert!(validate(r#"{"why":"w","tool":"grep","args":{"pattern":"x"}}"#, set).is_ok());
         assert!(validate(r#"{"why":"w","tool":"list","args":{}}"#, set).is_ok());
         assert!(validate("{\n \"why\": \"cut off", set).unwrap_err().starts_with("not valid JSON"));
         let long = format!(r#"{{"why":"{}","tool":"done","args":{{"report":"r"}}}}"#, "w".repeat(900));
         assert_eq!(validate(&long, set).unwrap().0.len(), WHY_CAP);
+    }
+
+    #[test]
+    fn run_check_is_routed_to_the_check_tool() {
+        assert!(is_check_shell("check") && is_check_shell(" ./check ") && is_check_shell("make check"));
+        assert!(!is_check_shell("checker") && !is_check_shell("cargo check") && !is_check_shell("ls"));
     }
 
     /// The live task 2 failure, 2026-11-24: the same call again and again.
