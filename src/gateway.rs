@@ -76,6 +76,8 @@ impl Gateway {
         let mut body = json!({"model": model, "messages": msgs, "stream": true,
             "stream_options": {"include_usage": true}, "max_tokens": max_tokens});
         body["reasoning_effort"] = if think { "low" } else { "none" }.into();
+        // mlx, vLLM and llama.cpp switch thinking off with this one; mlx ignores the one above.
+        if !think { body["chat_template_kwargs"] = json!({"enable_thinking": false}); }
         if let Some(s) = schema {
             body["response_format"] = json!({"type": "json_schema",
                 "json_schema": {"name": "plan", "strict": true, "schema": s}});
@@ -88,6 +90,14 @@ impl Gateway {
             other => other,
         };
         let mut res = send(&body);
+        // Not every server knows these two. A strict one answers 400 or 422 and names the
+        // field: drop it and send again, since the call works without it.
+        for field in ["stream_options", "chat_template_kwargs"] {
+            if matches!(&res, Err(GwError::Fatal(m)) if m.contains(field)) {
+                if let Some(o) = body.as_object_mut() { o.remove(field); }
+                res = send(&body);
+            }
+        }
         // A model with no chain of thought 400s on reasoning_effort ("does not support
         // thinking") -- the granite/qwen minis do. Drop the field and retry, so a mini can
         // plan: a plan/recon step routed to a mini would otherwise 400 on every call
@@ -245,6 +255,18 @@ mod tests {
         assert_eq!((r.content.as_str(), r.reasoning.as_str(), r.tokens_in, r.tokens_out, r.truncated), ("{\"a\":\"é\"}", "hm", 12, 3, false));
         let req = server.join().unwrap();
         assert!(req.contains("\"stream\":true") && req.contains("\"include_usage\":true"), "{req}");
+        assert!(req.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"), "{req}");
+    }
+
+    #[test]
+    fn a_strict_server_gets_the_call_again_without_the_fields_it_refuses() {
+        let url = stub(vec![
+            (422, "application/json", r#"{"detail":[{"type":"extra_forbidden","loc":["body","stream_options"]}]}"#.into()),
+            (400, "application/json", r#"{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs"}}"#.into()),
+            (200, "application/json", r#"{"choices":[{"message":{"content":"{}"}}],"usage":{}}"#.into()),
+        ]);
+        let r = Gateway::new(&url, "k").unwrap().chat("coral", &[], None, 100, false).unwrap();
+        assert_eq!(r.content, "{}");
     }
 
     #[test]
