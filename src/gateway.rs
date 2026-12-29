@@ -2,6 +2,7 @@
 //! The key is never put in an error or a log line.
 
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,7 +71,10 @@ impl Gateway {
     /// `schema` binds the reply to a JSON schema (DESIGN.md topic 9).
     /// `think: false` turns a reasoning model's chain of thought off; `true` asks for a low effort.
     pub fn chat(&self, model: &str, msgs: &[Value], schema: Option<&Value>, max_tokens: u32, think: bool) -> Result<Reply, String> {
-        let mut body = json!({"model": model, "messages": msgs, "stream": false, "max_tokens": max_tokens});
+        // Streamed, because a proxy in front of the model gives up on a reply that sends
+        // nothing for about two minutes (524), and a slow model needs longer than that.
+        let mut body = json!({"model": model, "messages": msgs, "stream": true,
+            "stream_options": {"include_usage": true}, "max_tokens": max_tokens});
         body["reasoning_effort"] = if think { "low" } else { "none" }.into();
         if let Some(s) = schema {
             body["response_format"] = json!({"type": "json_schema",
@@ -122,8 +126,13 @@ impl Gateway {
             req = req.set("Authorization", &format!("Bearer {}", self.key));
         }
         let sent = req.set("Content-Type", "application/json").send_string(&body.to_string());
-        let text = match sent {
-            Ok(resp) => resp.into_string().map_err(|e| GwError::Retry(format!("gateway reply unreadable: {e}")))?,
+        let v = match sent {
+            Ok(resp) if resp.content_type() == "text/event-stream" => join_stream(BufReader::new(resp.into_reader()))?,
+            // A server that does not stream sends the whole reply at once.
+            Ok(resp) => {
+                let text = resp.into_string().map_err(|e| GwError::Retry(format!("gateway reply unreadable: {e}")))?;
+                serde_json::from_str(&text).map_err(|_| GwError::Retry("gateway reply was not JSON".into()))?
+            }
             Err(ureq::Error::Status(401, _)) => {
                 self.auth_dead.store(true, Ordering::SeqCst);
                 return Err(GwError::Fatal("gateway answered 401: the key is wrong; all calls stop".into()));
@@ -143,7 +152,6 @@ impl Gateway {
             }
             Err(ureq::Error::Transport(t)) => return Err(GwError::Retry(format!("gateway unreachable: {t}. Check your network/DNS and that the gateway URL is right."))),
         };
-        let v: Value = serde_json::from_str(&text).map_err(|_| GwError::Retry("gateway reply was not JSON".into()))?;
         let msg = &v["choices"][0]["message"];
         let content = msg["content"].as_str().unwrap_or("").to_string();
         let reasoning = msg["reasoning"].as_str().or(msg["reasoning_content"].as_str()).unwrap_or("").to_string();
@@ -159,6 +167,35 @@ impl Gateway {
             truncated: v["choices"][0]["finish_reason"] == "length",
         })
     }
+}
+
+/// Joins a streamed reply into the shape of an unstreamed one. A stream that ends with
+/// neither finish_reason nor [DONE] was cut off: an error, never a short reply.
+fn join_stream(r: impl BufRead) -> Result<Value, GwError> {
+    let (mut content, mut reasoning) = (String::new(), String::new());
+    let (mut finish, mut usage, mut done) = (Value::Null, Value::Null, false);
+    for line in r.lines() {
+        let line = line.map_err(|e| GwError::Retry(format!("gateway reply unreadable: {e}")))?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+        if data == "[DONE]" {
+            done = true;
+            break;
+        }
+        let v: Value = serde_json::from_str(data).map_err(|_| GwError::Retry("gateway reply was not JSON".into()))?;
+        if !v["error"].is_null() {
+            let e: String = v["error"].to_string().chars().take(200).collect();
+            return Err(GwError::Retry(format!("the model failed mid-reply: {e}")));
+        }
+        let c = &v["choices"][0];
+        content += c["delta"]["content"].as_str().unwrap_or("");
+        reasoning += c["delta"]["reasoning"].as_str().or(c["delta"]["reasoning_content"].as_str()).unwrap_or("");
+        if !c["finish_reason"].is_null() { finish = c["finish_reason"].clone(); }
+        if !v["usage"].is_null() { usage = v["usage"].clone(); }
+    }
+    if !done && finish.is_null() {
+        return Err(GwError::Retry("the reply was cut off before its end".into()));
+    }
+    Ok(json!({"choices": [{"message": {"content": content, "reasoning": reasoning}, "finish_reason": finish}], "usage": usage}))
 }
 
 #[cfg(test)]
@@ -179,6 +216,52 @@ mod tests {
         let url = stub(vec![(200, "application/json", r#"{"choices":[{"message":{"content":"{\"tool\":\"write"},"finish_reason":"length"}],"usage":{}}"#.into())]);
         let r = Gateway::new(&url, "k").unwrap().chat("coral", &[], None, 10, false).unwrap();
         assert!(r.truncated);
+    }
+
+    #[test]
+    fn asks_for_a_stream_and_joins_it() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let (mut req, mut buf) = (String::new(), [0; 4096]);
+            while !req.ends_with('}') {
+                let n = s.read(&mut buf).unwrap();
+                req.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            let sse = concat!(
+                ": keep-alive\n\n",
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hm\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"a\\\":\"}}]}\r\n\r\n",
+                "data:{\"choices\":[{\"delta\":{\"content\":\"\\\"é\\\"}\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n",
+                "data: [DONE]\n\n");
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+            req
+        });
+        let r = Gateway::new(&url, "k").unwrap().chat("coral", &[], None, 100, false).unwrap();
+        assert_eq!((r.content.as_str(), r.reasoning.as_str(), r.tokens_in, r.tokens_out, r.truncated), ("{\"a\":\"é\"}", "hm", 12, 3, false));
+        let req = server.join().unwrap();
+        assert!(req.contains("\"stream\":true") && req.contains("\"include_usage\":true"), "{req}");
+    }
+
+    #[test]
+    fn a_stream_cut_off_or_failing_midway_is_an_error_not_a_short_reply() {
+        let part = "data: {\"choices\":[{\"delta\":{\"content\":\"{}\"}}]}\n\n";
+        let join = |s: String| match join_stream(s.as_bytes()) {
+            Ok(v) => Ok(v),
+            Err(GwError::Retry(m)) => Err(m),
+            Err(GwError::Fatal(m)) => panic!("not retried: {m}"),
+        };
+        assert!(join(part.into()).unwrap_err().contains("cut off"));
+        assert!(join(format!("{part}data: {{\"error\":{{\"message\":\"out of memory\"}}}}\n\ndata: [DONE]\n\n")).unwrap_err().contains("out of memory"));
+        assert!(join(format!("{part}data: {{\"choi")).unwrap_err().contains("not JSON"));
+        // Either end mark is enough: some servers send no [DONE], some no finish_reason.
+        assert_eq!(join(format!("{part}data: [DONE]\n\n")).unwrap()["choices"][0]["message"]["content"], "{}");
+        let v = join(format!("{part}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\n")).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
     }
 
     #[test]
