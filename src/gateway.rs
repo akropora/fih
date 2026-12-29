@@ -30,6 +30,11 @@ fn status_hint(code: u16) -> &'static str {
     }
 }
 
+/// The seconds the server asks us to wait, 0 when it does not say.
+fn wait_secs(resp: &ureq::Response) -> u64 {
+    resp.header("Retry-After").and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
 pub struct Gateway {
     url: String,
     key: String,
@@ -128,7 +133,15 @@ impl Gateway {
                 self.auth_dead.store(true, Ordering::SeqCst);
                 return Err(GwError::Fatal("gateway answered 401: the key is wrong; all calls stop".into()));
             }
-            // 429: the key's `inflight` cap; wait and try once more.
+            // 429 with a long wait: the key's allowance is used up, and a retry cannot help.
+            // Give the server's reason and when it ends.
+            Err(ureq::Error::Status(429, resp)) if wait_secs(&resp) > 60 => {
+                let mins = wait_secs(&resp).div_ceil(60);
+                let v: Value = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or_default();
+                let why: String = v["error"].as_str().or(v["error"]["message"].as_str()).unwrap_or("usage limit reached").chars().take(200).collect();
+                return Err(GwError::Fatal(format!("gateway answered 429: {why}. It resets in {} h {} min", mins / 60, mins % 60)));
+            }
+            // Any other 429: the key's `inflight` cap; wait and try once more.
             Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => return Err(GwError::Retry(format!("gateway answered {code}{}", status_hint(code)))),
             // 403: the key does not unlock this model. Name it and point at the shop.
             Err(ureq::Error::Status(403, _)) => {
@@ -200,6 +213,20 @@ mod tests {
         ]);
         let r = Gateway::new(&url, "k").unwrap().chat("magnesium-o1.5", &[], None, 100, true).unwrap();
         assert_eq!(r.content, "{}");
+    }
+
+    #[test]
+    fn a_used_up_allowance_says_when_it_resets_and_is_not_retried() {
+        // The gateway's own reply, 2026-12-29. One stub answer: a retry would find no server.
+        let url = stub(vec![(429, "application/json\r\nRetry-After: 13608", r#"{"error": "usage limit reached", "window": "5h", "resets_at": 1798543974}"#.into())]);
+        let e = Gateway::new(&url, "k").unwrap().chat("coral", &[], None, 100, false).unwrap_err();
+        assert_eq!(e, "gateway answered 429: usage limit reached. It resets in 3 h 47 min");
+        // A short wait is the in-flight cap: one more try, as before.
+        let url = stub(vec![
+            (429, "text/plain\r\nRetry-After: 10", "error code: 1015".into()),
+            (200, "application/json", r#"{"choices":[{"message":{"content":"{}"}}],"usage":{}}"#.into()),
+        ]);
+        assert_eq!(Gateway::new(&url, "k").unwrap().chat("coral", &[], None, 100, false).unwrap().content, "{}");
     }
 
     #[test]
