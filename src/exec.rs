@@ -85,7 +85,7 @@ fn shape(tool: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 /// Args a tool may omit because tools.rs supplies a default; the rest are required.
-/// A local model naturally calls `read(path)` or `grep(pattern)`; refusing that for a
+/// A small model naturally calls `read(path)` or `grep(pattern)`; refusing that for a
 /// missing `from`/`path` was fih being stricter than its own executor (live: magnesium).
 fn optional(tool: &str) -> &'static [&'static str] {
     match tool {
@@ -148,7 +148,7 @@ pub fn validate(content: &str, set: &[&str]) -> Result<(String, String, Value), 
     }
     let args = v.get("args").filter(|a| a.is_object()).ok_or("`args` (an object) is missing")?;
     for (k, ty) in shape(tool) {
-        // A local model often sends an omitted optional arg as JSON null, not absent;
+        // A small model often sends an omitted optional arg as JSON null, not absent;
         // treat null the same as missing so `read{path}` with "from":null is not refused.
         let ok = match (*ty, args.get(*k).filter(|v| !v.is_null())) {
             (_, None) => optional(tool).contains(k),

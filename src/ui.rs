@@ -343,7 +343,16 @@ pub fn draw(f: &mut Frame, v: &View, scroll: usize) {
         }
         f.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }).scroll((off, 0)).block(b), ask);
     }
-    f.render_widget(Paragraph::new(v.status.clone()).style(Style::default().fg(Color::Black).bg(Color::Gray)), status);
+    f.render_widget(Paragraph::new(bar(&v.status, crate::update::pending().as_deref()))
+        .style(Style::default().fg(Color::Black).bg(Color::Gray)), status);
+}
+
+/// The bottom bar, with an update marker appended when a newer fih is published.
+fn bar(status: &str, update: Option<&str>) -> String {
+    match update {
+        Some(v) => format!("{status}│ ⬆ fih {v} · /update "),
+        None => status.to_string(),
+    }
 }
 
 fn read_state(dir: &Path) -> Result<(Plan, Vec<Value>), String> {
@@ -1063,6 +1072,12 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use serde_json::json;
+
+    #[test]
+    fn the_bar_shows_a_pending_update_and_is_untouched_without_one() {
+        assert_eq!(bar(" idle │ q quit ", None), " idle │ q quit ");
+        assert_eq!(bar(" idle │ q quit ", Some("0.3.0")), " idle │ q quit │ ⬆ fih 0.3.0 · /update ");
+    }
 
     // Esc (stop) must kill a check command the run started, not just `fih go`.
     // The child backgrounds a grandchild that writes a marker; the old stop() killed

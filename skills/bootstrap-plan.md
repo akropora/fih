@@ -1,6 +1,6 @@
 ---
 name: bootstrap-plan
-description: Plan one task for the local models and stop for the user's approval.
+description: Plan one task for the models and stop for the user's approval.
 ---
 When: the user names /bootstrap-plan.
 

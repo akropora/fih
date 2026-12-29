@@ -142,7 +142,7 @@ pub fn intake(dir: &Path, prompt: &str) -> Result<String, String> {
     Ok(msg)
 }
 
-/// A local model (magnesium, not grammar-bound by mlx) often wraps its JSON in a
+/// An open model (magnesium, not grammar-bound by mlx) often wraps its JSON in a
 /// ```json ... ``` fence; serde chokes on the backticks. Return the fenced block's
 /// body, else the trimmed input. Slices `s`, so no allocation.
 pub fn unfence(s: &str) -> &str {
@@ -161,7 +161,7 @@ pub fn to_plan(content: &str) -> Result<Plan, String> {
     let mut out = Vec::new();
     for (i, s) in steps.iter().enumerate() {
         let class = match s["class"].as_str() {
-            // A local model naturally labels a read step `read`; it is the small (read) class.
+            // A small model naturally labels a read step `read`; it is the small (read) class.
             Some("small") | Some("read") => Class::Small,
             Some("code") => Class::Code,
             Some("open") => Class::Open,
@@ -175,7 +175,7 @@ pub fn to_plan(content: &str) -> Result<Plan, String> {
             needs = (1..=i).collect();
         }
         let action = s["do"].as_str().unwrap_or("");
-        // Weak local models drop `title` though the schema requires it (magnesium, not
+        // Weak small models drop `title` though the schema requires it (magnesium, not
         // grammar-bound by mlx, emits `step` instead): synthesize one from `do` so an
         // otherwise-valid plan is not thrown away for an empty header.
         let title = match s["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {

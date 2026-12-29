@@ -44,6 +44,21 @@ pub fn update_available() -> Option<String> {
     latest().filter(|v| v != VERSION)
 }
 
+/// A newer version, for the status bar to show. The first call starts the check
+/// (one HTTP GET, off-thread); it returns None until the reply lands, then the
+/// version string for as long as the process runs. Non-blocking, safe every frame.
+pub fn pending() -> Option<String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static PENDING: OnceLock<Arc<Mutex<Option<String>>>> = OnceLock::new();
+    let cell = PENDING.get_or_init(|| {
+        let cell = Arc::new(Mutex::new(None));
+        let c = Arc::clone(&cell);
+        std::thread::spawn(move || *c.lock().unwrap() = update_available());
+        cell
+    });
+    cell.lock().unwrap().clone()
+}
+
 /// The checksum for `file` from a `checksums.txt` body ("<sha256>  fih-<target>" lines).
 fn find_sum<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
     sums.lines().find_map(|l| {

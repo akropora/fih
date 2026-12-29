@@ -3,9 +3,9 @@
 # .fih/skills/ and a [deploy] command in .fih/config.toml.
 
 [endpoint]
-# Any OpenAI-compatible server: fih posts to <url>/v1/chat/completions with a JSON
-# schema in response_format and reads the reply as a stream. Ollama on this machine is
-# the default.
+# Your Akropora gateway, or any OpenAI-compatible server: fih posts to
+# <url>/v1/chat/completions with a JSON schema in response_format and reads the reply
+# as a stream. The example below points at a local server for development.
 url = "http://localhost:11434"
 # The bearer key, if the server wants one. Easiest: run `fih login` once -- it saves the
 # key to ~/.config/fih/key (0600) and fih finds it with no line here. Or name a file

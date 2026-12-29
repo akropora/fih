@@ -1,12 +1,20 @@
 # fih
 
-A small agent harness for **local models**. It takes a prompt, plans the work,
-routes each step to a model that fits, runs the step behind guard rails, and
-verifies it with a check you control — all on an OpenAI-compatible endpoint you
-run yourself (Ollama by default). No cloud model, no data leaving the box.
+A small agent harness for **Akropora's models**. It takes a prompt, plans the
+work, routes each step to the model that fits, runs the step behind guard rails,
+and verifies it with a check you control.
+
+fih drives the Akropora models (the magnesium family) over the gateway — they
+run there, not on your machine. The endpoint is OpenAI-compatible, so any server
+that speaks that API works too.
 
 fih is **security-first**: point it at an authorized engagement and it boxes
-itself to that scope. With no engagement it is an ordinary local coding agent.
+itself to that scope. With no engagement it is an ordinary coding agent.
+
+It runs on **Linux, macOS and Windows** (Windows needs Git for Windows for its
+shell — see [Requirements](#requirements)). When a newer fih is published, the
+status bar shows `⬆ fih <version> · /update`; run `fih update` to replace the
+binary in place (on Windows, `cargo install --git …`, which the message names).
 
 > **Status: v1.** fih runs real work today against localhost targets (CTF boxes
 > on a loopback) and as a general coding harness. Live *external-target*
@@ -41,11 +49,11 @@ intake -> plan -> [approve] -> dispatch -> execute -> verify -> record
 ## Requirements
 
 - Rust (stable) to build.
-- An OpenAI-compatible chat endpoint. [Ollama](https://ollama.com) on
-  `localhost:11434` is the default; any server that answers
-  `POST <url>/v1/chat/completions` with JSON-schema `response_format` works.
-- At least one local model for code steps. A small model for read/summarize
-  steps and an optional watcher model improve it but aren't required.
+- An OpenAI-compatible chat endpoint — your Akropora gateway (run `fih login`
+  to save its key), or any server that answers `POST <url>/v1/chat/completions`
+  with JSON-schema `response_format`.
+- A model for code steps. Smaller models for read/summarize steps and an
+  optional watcher model improve it but aren't required.
 - On Windows, [Git for Windows](https://git-scm.com/download/win): fih runs checks
   and `grep` with the `bash` it ships. There is no prebuilt binary yet, so build from
   source. The config goes in `%USERPROFILE%\.config\fih\config.toml`.

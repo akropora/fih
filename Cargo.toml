@@ -2,7 +2,7 @@
 name = "fih"
 version = "0.2.3"
 edition = "2021"
-description = "a small agent harness that plans, routes and runs steps on local models"
+description = "a small agent harness that plans, routes and runs an agent's steps behind guard rails"
 license = "Apache-2.0"
 
 [dependencies]
