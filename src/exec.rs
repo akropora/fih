@@ -270,7 +270,7 @@ pub fn folder_rules(root: &Path, files: &[String]) -> Vec<String> {
     for f in files {
         // A folder (`x/`) is its own first candidate; a file's is the folder it is in.
         let dirs = Path::new(f).ancestors().skip(usize::from(!f.ends_with('/'))).take_while(|d| !d.as_os_str().is_empty());
-        if let Some(p) = dirs.map(|d| d.join("CLAUDE.md").to_string_lossy().into_owned()).find(|p| root.join(p).is_file()) {
+        if let Some(p) = dirs.map(|d| format!("{}/CLAUDE.md", d.to_string_lossy().trim_end_matches('/'))).find(|p| root.join(p).is_file()) {
             if !out.contains(&p) && !files.contains(&p) {
                 out.push(p);
             }
@@ -291,6 +291,7 @@ fn delegate(m: &dyn Model, run: &Run, st: &Step, args: &Value) -> Result<Out, St
         return Err("`question` is empty".into());
     }
     let files: Vec<String> = args["files"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+    files.iter().try_for_each(|f| tools::on_this_machine(f))?;
     let model = crate::config::get().small[0].as_str();
     // The sub-step logs under this step's number, so the stream shows the fisher's calls.
     let sub = Step { n: st.n, title: format!("delegated: {}", cut(q, 50)), class: Class::Small, needs: vec![], files,
@@ -720,6 +721,17 @@ mod tests {
         let res = ev.iter().find(|e| e["tool"] == "delegate").unwrap();
         assert!(res["ok"] == true && res["result"].as_str().unwrap().contains("fisher3b answers: 9100"), "{res}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files are opened before the sub-step's own tools check a path.
+    #[test]
+    #[cfg(windows)]
+    fn delegate_never_opens_a_network_path() {
+        let dir = std::env::temp_dir();
+        let st = plan::parse("approved: yes\ngoal: g\n\n## 1. t\nclass: code\nfiles: a.txt\ndo: d\ncheck: true\nstatus: todo\n").unwrap().steps.remove(0);
+        let run = Run { dir: &dir, n_steps: 1, quiet: true, watch: None, condense: None, goal: String::new(), scope: vec![] };
+        let e = delegate(&Replay::of([]), &run, &st, &json!({"question": "q", "files": ["//127.0.0.1/C$/Windows/win.ini"]})).unwrap_err();
+        assert!(e.contains("start with a drive"), "{e}");
     }
 
     #[test]

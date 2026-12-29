@@ -7,13 +7,13 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::os;
 use crate::plan::Class;
 
 pub const READ_CAP: usize = 200;
@@ -35,6 +35,10 @@ pub fn names(action: &str, tool: &str) -> bool {
 /// A read step may name `ssh` too: it runs read-only commands only.
 pub fn step_set(class: Class, action: &str) -> Vec<&'static str> {
     let mut v = set(class).to_vec();
+    // `offline` has no way to take a command's network away on Windows, so `run` would only refuse.
+    if cfg!(windows) {
+        v.retain(|t| *t != "run");
+    }
     // `claude` (hand a sub-task to Claude Code) is offered like a fleet tool: a Code/Open
     // step that names it, and only where the Claude Code CLI is actually installed.
     if matches!(class, Class::Code | Class::Open) && names(action, "claude") && claude_available() {
@@ -137,6 +141,30 @@ pub struct Ctx {
     pub engagement: Option<crate::config::Scope>,
 }
 
+/// A relative path without `..`. On Windows a drive (`C:x`) or a leading `\` also leaves the repo.
+pub fn stays_inside(rel: &str) -> bool {
+    Path::new(rel).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Reads may leave the repo, not the machine: on Windows a path that starts with a slash can
+/// be a share (`\\host\x`, `//host/x`), which connects to that host and offers it the user's login.
+pub fn on_this_machine(rel: &str) -> Result<(), String> {
+    if cfg!(windows) && rel.starts_with(['/', '\\']) {
+        return Err(format!("path `{rel}` must be relative or start with a drive"));
+    }
+    Ok(())
+}
+
+/// Names that `root`, a `\\?\` path, lets Windows create but that git and most programs then
+/// cannot open: devices (`nul`, `con.txt`), a trailing dot or space, and streams (`a:b`).
+fn windows_can_name(rel: &str) -> bool {
+    rel.split(['/', '\\']).filter(|c| !matches!(*c, "" | ".")).all(|c| {
+        let stem = c.split('.').next().unwrap_or(c).trim_end().to_ascii_lowercase();
+        let port = stem.strip_prefix("com").or(stem.strip_prefix("lpt")).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+        !(port || matches!(stem.as_str(), "con" | "nul" | "aux" | "prn") || c.contains(':') || c.ends_with(['.', ' ']))
+    })
+}
+
 impl Ctx {
     pub fn new(root: &Path, files: Vec<String>, check: &str, hosts: Vec<String>) -> Result<Ctx, String> {
         let root = root.canonicalize().map_err(|e| format!("root {}: {e}", root.display()))?;
@@ -148,8 +176,11 @@ impl Ctx {
     /// A path the model may WRITE, inside `root`: no absolute path, no `..`, no symlink out.
     fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
         let p = Path::new(rel);
-        if rel.is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        if rel.is_empty() || !stays_inside(rel) {
             return Err(format!("path `{rel}` must be relative to the repo, without `..`"));
+        }
+        if cfg!(windows) && !windows_can_name(rel) {
+            return Err(format!("`{rel}` is not a file name Windows can use"));
         }
         let full = self.root.join(p);
         // The longest part that exists, canonical, must still be under root.
@@ -172,6 +203,7 @@ impl Ctx {
         if rel.is_empty() {
             return Err("path is empty".into());
         }
+        on_this_machine(rel)?;
         let p = Path::new(rel);
         Ok(if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) })
     }
@@ -253,8 +285,8 @@ fn read(ctx: &mut Ctx, rel: &str, from: usize, lines: usize) -> Result<Out, Stri
 
 fn grep(ctx: &Ctx, pattern: &str, rel: &str) -> Result<Out, String> {
     ctx.resolve_read(rel)?;
-    let mut c = Command::new("grep");
-    c.args(["-rnIE", "--exclude-dir=.git", "--", pattern, rel]).current_dir(&ctx.root);
+    let mut c = os::shell("sh", r#"exec grep -rnIE --exclude-dir=.git -- "$FIH_PATTERN" "$FIH_PATH""#);
+    c.env("FIH_PATTERN", pattern).env("FIH_PATH", rel).current_dir(&ctx.root);
     let (code, out) = run_cmd(&mut c, ctx.timeout, 256 * 1024);
     if code == "2" {
         return Err(format!("grep failed: {}", out.trim()));
@@ -302,6 +334,10 @@ fn replace(ctx: &mut Ctx, rel: &str, old: &str, new: &str) -> Result<Out, String
         return Err("`old` is empty".into());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+    // `read` shows no \r, so the model cannot send the line ends of a CRLF file (git's default on Windows).
+    let all_crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
+    let crlf = |s: &str| if all_crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.into() };
+    let (old, new) = (&crlf(old), &crlf(new));
     match text.matches(old).count() {
         0 => return Err(format!("`old` does not occur in {rel}; read the file and copy the text exactly")),
         1 => {}
@@ -506,10 +542,10 @@ fn labelled(code: &str, out: &str) -> String {
 }
 
 fn check(ctx: &mut Ctx) -> Result<Out, String> {
-    let mut c = Command::new("bash");
     // pipefail so a check like `cargo test ... | tail -5` reports the test's failure, not
     // tail's exit 0 -- a masked check passes falsely and the step never settles (seen live).
-    c.arg("-o").arg("pipefail").arg("-c").arg(&ctx.check).current_dir(&ctx.root);
+    let mut c = os::shell("bash", &format!("set -o pipefail\n{}", ctx.check));
+    c.current_dir(&ctx.root);
     let (code, out) = run_cmd(&mut c, ctx.timeout, KEEP_HEAD);
     ctx.check_passed = code == "0";
     let verdict = if ctx.check_passed { "pass" } else { "FAIL" };
@@ -614,8 +650,8 @@ fn deploy(ctx: &mut Ctx, device: &str) -> Result<Out, String> {
         return Ok(Out::Approve(action));
     };
     ctx.approved.remove(i); // one call per approval
-    let mut c = Command::new("sh");
-    c.arg("-c").arg(template.replace("{device}", device)).current_dir(&ctx.root);
+    let mut c = os::shell("sh", &template.replace("{device}", device));
+    c.current_dir(&ctx.root);
     let (code, out) = run_cmd(&mut c, ctx.timeout, KEEP_HEAD);
     ctx.check_passed = false;
     Ok(Out::Text(format!("deploy {device}: exit {code}\n{out}")))
@@ -665,11 +701,10 @@ fn fetch(ctx: &Ctx, url: &str) -> Result<Out, String> {
 /// Run a command in its own process group with a timeout. Returns (exit label, output),
 /// the output kept to `keep` bytes at each end.
 pub fn run_cmd(c: &mut Command, timeout: Duration, keep: usize) -> (String, String) {
-    let mut child = match c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn() {
+    let mut child = match os::spawn(c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())) {
         Ok(ch) => ch,
         Err(e) => return ("127".into(), format!("could not start: {e}")),
     };
-    let pgid = child.id();
     let buf = Arc::new(Mutex::new(HeadTail { keep, ..Default::default() }));
     let mut pumps = Vec::new();
     if let Some(o) = child.stdout.take() {
@@ -683,7 +718,7 @@ pub fn run_cmd(c: &mut Command, timeout: Duration, keep: usize) -> (String, Stri
         match child.try_wait() {
             Ok(Some(st)) => break (st.code().map_or("signal".into(), |c| c.to_string()), false),
             Ok(None) if started.elapsed() >= timeout => {
-                kill_group(pgid);
+                child.kill_all();
                 let _ = child.wait();
                 break ("124".into(), true);
             }
@@ -692,7 +727,7 @@ pub fn run_cmd(c: &mut Command, timeout: Duration, keep: usize) -> (String, Stri
         }
     };
     // A grandchild may still hold the pipes open. Kill the group so the readers reach EOF.
-    kill_group(pgid);
+    child.kill_all();
     for p in pumps {
         let _ = p.join();
     }
@@ -715,10 +750,6 @@ fn pump<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<HeadTail>>) -> JoinHa
             }
         }
     })
-}
-
-fn kill_group(pgid: u32) {
-    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// Keeps the first and the last `keep` bytes; memory stays bounded.
@@ -906,12 +937,21 @@ mod tests {
         let (d, mut c) = repo("paths");
         // Read-only tools may reach anywhere on the host (absolute paths), so a task can
         // inspect the OS, /proc, config outside the tree.
-        assert!(call(&mut c, "read", &json!({"path": "/etc/passwd"})).is_ok());
+        let etc = if cfg!(windows) { r"C:\Windows\System32\drivers\etc" } else { "/etc" };
+        assert!(call(&mut c, "read", &json!({"path": format!("{etc}/hosts")})).is_ok());
         // Writes stay confined to the repo: an absolute path, or one that escapes via a
-        // symlink, is rejected.
-        std::os::unix::fs::symlink("/etc", d.join("out")).unwrap();
+        // symlink (or a Windows junction, which needs no admin), is rejected.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(etc, d.join("out")).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join("out")).arg(etc).output().unwrap().status.success());
         rejects(call(&mut c, "write", &json!({"path": "/etc/x", "text": "x"})), "must be relative");
         rejects(call(&mut c, "write", &json!({"path": "out/x", "text": "x"})), "leaves the repo");
+        if cfg!(windows) {
+            for p in [r"C:\x", "C:/x", "C:x", r"\x", r"out\..\..\x", r"\\host\share\x"] {
+                rejects(call(&mut c, "write", &json!({"path": p, "text": "x"})), "must be relative");
+            }
+        }
     }
 
     #[test]
@@ -921,6 +961,15 @@ mod tests {
         assert_eq!(t.lines().count(), GREP_CAP + 1);
         assert!(t.contains("250 more hits cut"));
         assert_eq!(text(call(&mut c, "grep", &json!({"pattern": "nothing-here"}))), "(no matches)");
+    }
+
+    #[test]
+    fn grep_gets_its_pattern_verbatim() {
+        let (d, mut c) = repo("grep-quote");
+        std::fs::write(d.join("q.txt"), "it's a\\b\n").unwrap();
+        for p in ["it's", r"a\\b", "q.*s|it.s", "$HOME|it"] {
+            assert!(text(call(&mut c, "grep", &json!({"pattern": p}))).contains("q.txt:1:"), "{p}");
+        }
     }
 
     #[test]
@@ -940,6 +989,52 @@ mod tests {
         assert!(std::fs::read_to_string(d.join("src/app.py")).unwrap().starts_with("x = 2\n"));
     }
 
+    /// `read` shows the model no \r, so a multi-line `old` never matched a CRLF checkout.
+    #[test]
+    fn replace_keeps_the_line_ends_of_a_crlf_file() {
+        let (d, mut c) = repo("crlf");
+        std::fs::write(d.join("src/app.py"), "a = 1\r\nb = 1\r\nc = 1\r\n").unwrap();
+        text(call(&mut c, "replace", &json!({"path": "src/app.py", "old": "a = 1\nb = 1\n", "new": "a = 2\nb = 2\n"})));
+        assert_eq!(std::fs::read_to_string(d.join("src/app.py")).unwrap(), "a = 2\r\nb = 2\r\nc = 1\r\n");
+    }
+
+    /// Mixed line ends: the text matches as it is written, and no line end changes.
+    #[test]
+    fn replace_leaves_a_mixed_file_as_it_is() {
+        let (d, mut c) = repo("mixed");
+        std::fs::write(d.join("src/app.py"), "h\r\na\nb\nc\n").unwrap();
+        text(call(&mut c, "replace", &json!({"path": "src/app.py", "old": "a\nb\n", "new": "A\nB\n"})));
+        assert_eq!(std::fs::read_to_string(d.join("src/app.py")).unwrap(), "h\r\nA\nB\nc\n");
+    }
+
+    /// A UNC path is a connection to a host the model picks, with the user's login offered to it.
+    #[test]
+    #[cfg(windows)]
+    fn reads_never_open_a_network_path() {
+        let (_d, mut c) = repo("unc");
+        // This machine's own share, so a miss reads a real file and leaves no doubt.
+        for p in [r"\\127.0.0.1\C$\Windows\win.ini", "//127.0.0.1/C$/Windows/win.ini", r"\\?\UNC\127.0.0.1\C$\Windows\win.ini",
+                  r"\\.\UNC\127.0.0.1\C$\Windows\win.ini", r"\??\UNC\127.0.0.1\C$\Windows\win.ini"] {
+            for (tool, args) in [("read", json!({"path": p})), ("grep", json!({"pattern": ".", "path": p})), ("list", json!({"path": p}))] {
+                rejects(call(&mut c, tool, &args), "start with a drive");
+            }
+        }
+        text(call(&mut c, "read", &json!({"path": r"C:\Windows\win.ini"})));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn write_refuses_names_windows_and_git_cannot_open() {
+        let (d, mut c) = repo("names");
+        for p in ["out/nul", "out/CON.txt", "out/com1", "out/x.", "out/x ", "out/aux /y", "out/app.py:s"] {
+            rejects(call(&mut c, "write", &json!({"path": p, "text": "x"})), "not a file name Windows can use");
+        }
+        assert!(!d.join("out").exists());
+        for p in ["out/console.txt", "out/.gitignore", "out/com10", "out/coma.txt", "out/a.b.c"] {
+            text(call(&mut c, "write", &json!({"path": p, "text": "x"})));
+        }
+    }
+
     #[test]
     fn write_makes_new_files_only_in_scope() {
         let (d, mut c) = repo("write");
@@ -956,6 +1051,10 @@ mod tests {
         let (_d, mut c) = repo("run");
         rejects(call(&mut c, "run", &json!({"cmd": "sudo ls"})), "sudo");
         rejects(call(&mut c, "run", &json!({"cmd": "git push origin main"})), "git push");
+        if cfg!(windows) {
+            // Nothing here can take its network away, so it is not offered, and fails closed if called.
+            return rejects(call(&mut c, "run", &json!({"cmd": "echo hi"})), "run is off");
+        }
         let t = text(call(&mut c, "run", &json!({"cmd": "yes | head -c 5000"})));
         assert!(t.contains("bytes cut"), "{t}");
         c.timeout = Duration::from_millis(300);
@@ -982,7 +1081,9 @@ mod tests {
 
     #[test]
     fn fleet_tools_only_when_the_step_names_them() {
-        assert_eq!(step_set(Class::Code, "fix the slug"), ["read", "grep", "replace", "write", "run", "fetch", "delegate", "check", "done"]);
+        let mut code = vec!["read", "grep", "replace", "write", "run", "fetch", "delegate", "check", "done"];
+        code.retain(|t| cfg!(unix) || *t != "run");
+        assert_eq!(step_set(Class::Code, "fix the slug"), code);
         assert!(step_set(Class::Code, "Read the uptime over ssh.").contains(&"ssh"));
         assert_eq!(step_set(Class::Small, "Read the uptime over ssh."), ["read", "grep", "list", "done", "ssh"]);
         assert!(!step_set(Class::Small, "deploy it, then commit").iter().any(|t| *t == "deploy" || *t == "commit"));
@@ -999,6 +1100,7 @@ mod tests {
         rejects(call(&mut c, "deploy", &json!({"device": "../x"})), "letters");
         std::fs::create_dir_all(d.join("devices/api")).unwrap();
         std::fs::write(d.join("devices/api/deploy.sh"), "#!/bin/sh\necho deployed > ../../deployed.marker\n").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(d.join("devices/api/deploy.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         assert_eq!(call(&mut c, "deploy", &json!({"device": "api"})), Ok(Out::Approve("deploy api".into())));
         assert!(!d.join("deployed.marker").exists(), "nothing runs without approval");
@@ -1036,6 +1138,9 @@ mod tests {
         }
         for cmd in ["grep -r ssh .", "cat ~/.ssh/config", "echo sshd", "python3 sshlib.py"] {
             assert!(!remote(cmd), "local: {cmd}");
+        }
+        if cfg!(windows) {
+            return; // `run` is off
         }
         // A script that reaches out itself: the OS refuses it. Localhost still works.
         let out = text(call(&mut c, "run", &json!({"cmd": "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), timeout=5)\""})));

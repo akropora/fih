@@ -19,11 +19,11 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::exec::cut;
+use crate::os::{self, Proc};
 use crate::plan::{self, Class, Plan, Status};
 
 /// Calls shown for the current step.
@@ -356,29 +356,29 @@ fn read_events(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-fn spawn(dir: &Path, args: &[&str], log: &str) -> Result<Child, String> {
+fn spawn(dir: &Path, args: &[&str], log: &str) -> Result<Proc, String> {
     std::fs::create_dir_all(dir.join(".wp")).map_err(|e| e.to_string())?;
     let log = std::fs::File::create(dir.join(log)).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Command::new(exe).args(args).current_dir(dir).stdin(Stdio::null())
-        .process_group(0) // its own group, so Esc (stop) can kill a check command it starts too
-        .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).spawn().map_err(|e| format!("cannot start fih {}: {e}", args[0]))
+    // Its own group, so Esc (stop) can kill a check command it starts too.
+    os::spawn(Command::new(exe).args(args).current_dir(dir).stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)).map_err(|e| format!("cannot start fih {}: {e}", args[0]))
 }
 
-fn spawn_go(dir: &Path) -> Result<Child, String> {
+fn spawn_go(dir: &Path) -> Result<Proc, String> {
     let _ = std::fs::remove_file(dir.join(INTERRUPTED));
     spawn(dir, &["go"], ".wp/go.log")
 }
 
 fn edit_plan(dir: &Path, term: &mut ratatui::DefaultTerminal) {
     ratatui::restore();
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| if cfg!(windows) { "notepad" } else { "vi" }.into());
     let _ = Command::new(editor).arg(dir.join(crate::PLAN)).status();
     *term = ratatui::init();
 }
 
 /// Apply choice `k` (1-3) to the plan.
-fn choose(dir: &Path, ask: &Ask, k: u8, go: &mut Option<Child>, term: &mut ratatui::DefaultTerminal) -> Result<(), String> {
+fn choose(dir: &Path, ask: &Ask, k: u8, go: &mut Option<Proc>, term: &mut ratatui::DefaultTerminal) -> Result<(), String> {
     let path = dir.join(crate::PLAN);
     let mut p = read_state(dir)?.0;
     match (ask, k) {
@@ -408,7 +408,7 @@ fn choose(dir: &Path, ask: &Ask, k: u8, go: &mut Option<Child>, term: &mut ratat
     Ok(())
 }
 
-fn running(c: &mut Option<Child>) -> bool {
+fn running(c: &mut Option<Proc>) -> bool {
     c.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
 }
 
@@ -416,7 +416,7 @@ fn running(c: &mut Option<Child>) -> bool {
 pub fn run(dir: &Path) -> Result<String, String> {
     read_state(dir)?; // a bad plan is reported before the screen opens
     let mut term = ratatui::init();
-    let mut go: Option<Child> = None;
+    let mut go: Option<Proc> = None;
     let mut note = String::new();
     let mut scroll = 0;
     let res = loop {
@@ -814,20 +814,13 @@ fn paste(on: bool) {
     let _ = if on { execute!(std::io::stdout(), EnableBracketedPaste) } else { execute!(std::io::stdout(), DisableBracketedPaste) };
 }
 
-/// Stop a child (Esc). `spawn` puts it in its own process group, so one kill to the
-/// negative group id takes the `fih` child and any check command it started.
-fn stop(c: &mut Option<Child>) {
+/// Stop a child (Esc): the `fih` child and any check command it started.
+fn stop(c: &mut Option<Proc>) {
     if let Some(mut ch) = c.take() {
-        kill_group(ch.id());
+        ch.kill_all();
         let _ = ch.kill(); // fallback, in case the group kill missed the leader
         let _ = ch.wait();
     }
-}
-
-/// SIGKILL a whole process group by its leader pid. No libc dep: shell out to `kill`,
-/// which reads a negative argument as a group id (macOS/BSD and Linux).
-fn kill_group(pid: u32) {
-    let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
 }
 
 /// The requests sent so far in this session, oldest first: the Up/Down history.
@@ -841,7 +834,7 @@ pub fn session(dir: &Path) -> Result<String, String> {
     exclude_from_git(dir);
     let mut term = ratatui::init();
     paste(true);
-    let (mut planner, mut go): (Option<Child>, Option<Child>) = (None, None);
+    let (mut planner, mut go): (Option<Proc>, Option<Proc>) = (None, None);
     let (mut input, mut note, mut scroll) = (Edit::default(), String::new(), 0usize);
     // Output of /help and /skills, shown under the stream until the next request.
     let mut local: Vec<Line<'static>> = Vec::new();
@@ -1078,11 +1071,8 @@ mod tests {
     fn stop_kills_a_grandchild_too() {
         let marker = std::env::temp_dir().join(format!("fih-stop-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let ch = Command::new("sh")
-            .arg("-c").arg(format!("(sleep 1; : > {}) & wait", marker.display()))
-            .process_group(0)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().unwrap();
+        let ch = os::spawn(os::shell("sh", &format!("(sleep 1; : > '{}') & wait", marker.display()))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).unwrap();
         stop(&mut Some(ch));
         std::thread::sleep(Duration::from_millis(1500)); // past the grandchild's sleep
         assert!(!marker.exists(), "the grandchild survived the stop and wrote the marker");

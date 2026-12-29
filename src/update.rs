@@ -77,7 +77,8 @@ fn sha256_file(p: &Path) -> Result<String, String> {
 /// new version. The install dir must be writable; a system path (root-owned) needs the
 /// installer run with the right permissions instead.
 pub fn self_update() -> Result<String, String> {
-    let target = target().ok_or_else(|| format!("no prebuilt fih for {}/{}", std::env::consts::OS, std::env::consts::ARCH))?;
+    let target = target().ok_or_else(|| format!("no prebuilt fih for {}/{}; update with `cargo install --git https://github.com/akropora/fih`",
+                                                   std::env::consts::OS, std::env::consts::ARCH))?;
     let base = base();
     let file = format!("fih-{target}");
     let bin = get_bytes(&format!("{base}/dl/{file}"))?;
@@ -98,8 +99,8 @@ pub fn self_update() -> Result<String, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("SHA-256 mismatch (got {got}, want {want}); not updating"));
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &exe).map_err(|e| format!("cannot replace {} ({e}); is the install dir writable?", exe.display()))?;
     Ok(latest().unwrap_or_else(|| "the latest version".into()))
 }
@@ -111,8 +112,8 @@ mod tests {
     #[test]
     fn version_is_compiled_in() {
         assert!(!VERSION.is_empty());
-        // The host that runs the tests is one we publish for.
-        assert!(target().is_some(), "no target for {}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        // The host that runs the tests is one we publish for (no Windows binary yet).
+        assert!(cfg!(windows) || target().is_some(), "no target for {}/{}", std::env::consts::OS, std::env::consts::ARCH);
     }
 
     #[test]

@@ -46,6 +46,9 @@ intake -> plan -> [approve] -> dispatch -> execute -> verify -> record
   `POST <url>/v1/chat/completions` with JSON-schema `response_format` works.
 - At least one local model for code steps. A small model for read/summarize
   steps and an optional watcher model improve it but aren't required.
+- On Windows, [Git for Windows](https://git-scm.com/download/win): fih runs checks
+  and `grep` with the `bash` it ships. There is no prebuilt binary yet, so build from
+  source. The config goes in `%USERPROFILE%\.config\fih\config.toml`.
 
 ## Quickstart
 
@@ -96,7 +99,8 @@ model is treated as untrusted:
   paths out.
 - `write` (new files only), `replace` (edit in place) — only files the step owns.
 - `run` — a shell command, localhost-only, behind a deny list (no `sudo`, no
-  `rm -rf /`, no pipe-to-shell, no disk or power control, …).
+  `rm -rf /`, no pipe-to-shell, no disk or power control, …). Not offered on
+  Windows, where fih has no way yet to keep a command off the network.
 - `fetch` — HTTP, and **only** to hosts in the engagement scope (see below).
 - `ssh` — only to aliases you allowlist in config; a read-only command runs
   freely, anything that writes waits for your approval; commands that could cut
