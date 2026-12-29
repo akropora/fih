@@ -35,7 +35,8 @@ pub struct Config {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
 }
 
 fn user_dir() -> PathBuf {
@@ -100,7 +101,7 @@ pub fn save_key(key: &str) -> Result<String, String> {
     std::fs::write(&path, format!("{key}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     #[cfg(unix)]
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
-    Ok(format!("key saved to {} (0600)", path.display()))
+    Ok(format!("key saved to {}{}", path.display(), if cfg!(unix) { " (0600)" } else { "" }))
 }
 
 /// `~/x` to `$HOME/x`.

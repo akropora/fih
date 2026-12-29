@@ -187,7 +187,7 @@ pub fn parse(text: &str) -> Result<Plan, ParseError> {
             Some((v, l)) => {
                 let fs = list(&v);
                 for p in &fs {
-                    if p.starts_with('/') || p.split('/').any(|c| c == "..") {
+                    if !crate::tools::stays_inside(p) {
                         return err(l, format!("step {n}: file `{p}` must be inside the repo (no leading `/`, no `..`)"));
                     }
                 }
@@ -328,7 +328,8 @@ status: todo
 
     #[test]
     fn files_must_be_inside_the_repo() {
-        for bad in ["files: /tmp/x.py\n", "files: ../x.py\n"] {
+        let drive = if cfg!(windows) { "files: C:/tmp/x.py\n" } else { "files: /tmp/x.py\n" };
+        for bad in ["files: /tmp/x.py\n", "files: ../x.py\n", drive] {
             let p = GOOD.replacen("files: devices/api/bin/gateway\n", bad, 1);
             assert!(parse(&p).unwrap_err().msg.contains("inside the repo"), "{bad:?}");
         }

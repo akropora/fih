@@ -4,6 +4,7 @@ mod budget;
 mod config;
 mod exec;
 mod gateway;
+mod os;
 mod plan;
 mod planner;
 mod router;
@@ -176,8 +177,8 @@ fn eval(task: &str, replay: Option<&Path>, record: bool, no_watch: bool) -> Resu
     let k = RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("fih-eval-{task}-{ts}-{}-{k}", std::process::id()));
     let sh = |cmd: &str| {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(cmd).current_dir(&dir);
+        let mut c = os::shell("sh", cmd);
+        c.current_dir(&dir);
         tools::run_cmd(&mut c, std::time::Duration::from_secs(30), 400)
     };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

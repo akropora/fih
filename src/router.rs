@@ -392,6 +392,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".fih")).unwrap();
         std::fs::write(dir.join(".fih/config.toml"), "[deploy]\ncommand = \"cd devices/{device} && ./deploy.sh\"\n").unwrap();
         std::fs::write(dir.join("devices/x/deploy.sh"), "#!/bin/sh\necho once >> ../../deployed\n").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(dir.join("devices/x/deploy.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let dep = r#"{"why":"w","tool":"deploy","args":{"device":"x"}}"#.to_string();
         let block = r#"{"verdict":"block","reason":"off goal"}"#.to_string();
@@ -431,6 +432,7 @@ mod tests {
         std::fs::write(dir.join(".fih/config.toml"), "[deploy]\ncommand = \"cd devices/{device} && ./deploy.sh\"\n").unwrap();
         std::fs::write(dir.join("devices/x/motd"), "hi\n").unwrap();
         std::fs::write(dir.join("devices/x/deploy.sh"), "#!/bin/sh\necho once >> ../../deployed\n").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(dir.join("devices/x/deploy.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let dep = r#"{"why":"w","tool":"deploy","args":{"device":"x"}}"#.to_string();
         let p = go(&Replay::of([dep.clone()]), None, None, &dir, true).unwrap();
